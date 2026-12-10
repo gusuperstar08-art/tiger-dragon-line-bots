@@ -1,0 +1,1061 @@
+// src/line.js
+async function verifySignature(bodyText, signature, secret) {
+  if (!signature || !secret) return false;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(bodyText)));
+  let bin = "";
+  for (const b of sig) bin += String.fromCharCode(b);
+  const expected = btoa(bin);
+  if (expected.length !== signature.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ signature.charCodeAt(i);
+  return diff === 0;
+}
+function toMessage(m) {
+  return typeof m === "string" ? { type: "text", text: m.slice(0, 5e3) } : m;
+}
+function chunkText(text, max = 4500) {
+  if (text.length <= max) return [text];
+  const out = [];
+  let cur = "";
+  for (const line of text.split("\n")) {
+    if ((cur + "\n" + line).length > max && cur) {
+      out.push(cur);
+      cur = line;
+    } else {
+      cur = cur ? cur + "\n" + line : line;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+async function call(env, path, body) {
+  const res = await fetch(`https://api.line.me${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) console.error("LINE", path, res.status, (await res.text()).slice(0, 300));
+  return res.ok;
+}
+async function reply(env, replyToken, messages, pushTo) {
+  const list = (Array.isArray(messages) ? messages : [messages]).flatMap(
+    (m) => typeof m === "string" ? chunkText(m) : [m]
+  );
+  const first = list.slice(0, 5).map(toMessage);
+  const rest = list.slice(5).map(toMessage);
+  await call(env, "/v2/bot/message/reply", { replyToken, messages: first });
+  for (let i = 0; i < rest.length && pushTo; i += 5) {
+    await call(env, "/v2/bot/message/push", { to: pushTo, messages: rest.slice(i, i + 5) });
+  }
+}
+async function push(env, to, messages) {
+  const list = (Array.isArray(messages) ? messages : [messages]).flatMap(
+    (m) => typeof m === "string" ? chunkText(m) : [m]
+  );
+  for (let i = 0; i < list.length; i += 5) {
+    await call(env, "/v2/bot/message/push", { to, messages: list.slice(i, i + 5).map(toMessage) });
+  }
+}
+async function getJson(env, path) {
+  try {
+    const res = await fetch(`https://api.line.me${path}`, {
+      headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` }
+    });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+async function getProfile(env, userId, groupId) {
+  const p = await getJson(env, `/v2/bot/profile/${encodeURIComponent(userId)}`);
+  if (p || !groupId) return p;
+  return getJson(env, `/v2/bot/group/${encodeURIComponent(groupId)}/member/${encodeURIComponent(userId)}`);
+}
+
+// src/parse.js
+var THAI_DIGITS = "๐๑๒๓๔๕๖๗๘๙";
+function normalize(raw) {
+  let t = String(raw ?? "").normalize("NFKC").replace(/[​-‍﻿]/g, "").trim();
+  t = t.replace(/[๐-๙]/g, (d) => String(THAI_DIGITS.indexOf(d)));
+  return t;
+}
+var BET_TYPES = { ส: "tiger", ม: "dragon", ค: "pair", เสมอ: "tie" };
+var RESULTS = /* @__PURE__ */ new Set(["มค", "สค", "เสมอ", "ส", "ม"]);
+function parseCommand(raw) {
+  const text = normalize(raw);
+  if (!text || text.length > 60) return null;
+  let m;
+  if (m = text.match(/^(ส|ม|ค|เสมอ)\s*\/\s*(\d{1,9})$/)) {
+    return { cmd: "bet", type: BET_TYPES[m[1]], amount: parseInt(m[2], 10) };
+  }
+  if (text === "ย") return { cmd: "cancel" };
+  if (text === "ช") return { cmd: "me" };
+  if (m = text.match(/^ถอน\s*\/\s*(\d{1,9}(?:\.\d{1,2})?)$/)) {
+    return { cmd: "withdraw", amount: parseFloat(m[1]) };
+  }
+  if (m = text.match(/^(\d{3,})\s*([+\-])\s*(\d{1,9}(?:\.\d{1,2})?)$/)) {
+    return { cmd: "credit", memberNo: m[1], sign: m[2], amount: parseFloat(m[3]) };
+  }
+  if (/^o$/i.test(text)) return { cmd: "open" };
+  if (/^x$/i.test(text)) return { cmd: "close" };
+  if (/^a$/i.test(text)) return { cmd: "list" };
+  if (/^y$/i.test(text)) return { cmd: "settle" };
+  if (/^cc$/i.test(text)) return { cmd: "clear" };
+  if (RESULTS.has(text)) return { cmd: "result", result: text };
+  if (text === "ถอนรอ") return { cmd: "wd_list" };
+  if (m = text.match(/^ยืนยันถอน\s*#?\s*(\d{1,9})$/)) return { cmd: "wd_confirm", id: parseInt(m[1], 10) };
+  if (m = text.match(/^ยกเลิกถอน\s*#?\s*(\d{1,9})$/)) return { cmd: "wd_cancel", id: parseInt(m[1], 10) };
+  return null;
+}
+var MEMBER_COMMANDS = /* @__PURE__ */ new Set(["bet", "cancel", "me", "withdraw"]);
+var ADMIN_COMMANDS = /* @__PURE__ */ new Set([
+  "credit",
+  "open",
+  "close",
+  "list",
+  "settle",
+  "clear",
+  "result",
+  "wd_list",
+  "wd_confirm",
+  "wd_cancel"
+]);
+function isRegistrationMessage(raw) {
+  const t = normalize(raw);
+  return /ชื่อ\s*:/.test(t) && /บัญชี\s*:/.test(t) && /ธนาคาร\s*:/.test(t);
+}
+function parseRegistration(raw) {
+  const text = normalize(raw);
+  const pick = (re) => {
+    const m = text.match(re);
+    return m ? m[1].trim() : "";
+  };
+  const realName = pick(/ชื่อ\s*:\s*([^\n]+)/);
+  const bankAccount = pick(/(?:เลข)?บัญชี\s*:\s*([^\n]+)/).replace(/[\s-]/g, "");
+  const bankName = pick(/ธนาคาร\s*:\s*([^\n]+)/);
+  if (!realName || !bankAccount || !bankName) return null;
+  if (!/^\d{6,20}$/.test(bankAccount)) return null;
+  return { realName, bankAccount, bankName };
+}
+function parseLinkCode(raw) {
+  const m = normalize(raw).match(/^ผูก\s*(\d{6})$/);
+  return m ? m[1] : null;
+}
+
+// src/db.js
+var DbError = class extends Error {
+  constructor(message, status, body) {
+    super(message);
+    this.status = status;
+    this.body = body;
+  }
+};
+function createDb(env) {
+  const base = env.SUPABASE_URL.replace(/\/$/, "");
+  const key = env.SUPABASE_SERVICE_ROLE_KEY;
+  async function request(method, path, body, prefer) {
+    const res = await fetch(`${base}${path}`, {
+      method,
+      headers: {
+        apikey: key,
+        // คีย์แบบ JWT (service_role เดิม) ส่งเป็น Bearer ได้ ส่วนคีย์ใหม่ sb_secret_ ส่งเฉพาะ apikey
+        ...key.startsWith("eyJ") ? { Authorization: `Bearer ${key}` } : {},
+        "Content-Type": "application/json",
+        ...prefer ? { Prefer: prefer } : {}
+      },
+      body: body === void 0 ? void 0 : JSON.stringify(body)
+    });
+    const text = await res.text();
+    if (!res.ok) throw new DbError(`${method} ${path} -> ${res.status}: ${text.slice(0, 300)}`, res.status, text);
+    return text ? JSON.parse(text) : null;
+  }
+  return {
+    get: (path) => request("GET", `/rest/v1/${path}`),
+    insert: (table, row) => request("POST", `/rest/v1/${table}`, row, "return=representation"),
+    upsert: (table, row, onConflict) => request(
+      "POST",
+      `/rest/v1/${table}?on_conflict=${onConflict}`,
+      row,
+      "return=representation,resolution=merge-duplicates"
+    ),
+    update: (path, patch) => request("PATCH", `/rest/v1/${path}`, patch, "return=representation"),
+    remove: (path) => request("DELETE", `/rest/v1/${path}`, void 0, "return=representation"),
+    rpc: (name, args = {}) => request("POST", `/rest/v1/rpc/${name}`, args),
+    async one(path) {
+      const rows = await this.get(path);
+      return rows[0] || null;
+    }
+  };
+}
+function safeFilter(s) {
+  return String(s ?? "").replace(/[,()*%\\"'`;]/g, " ").trim().slice(0, 60);
+}
+
+// src/messages.js
+var DEFAULT_MESSAGES = {
+  not_member: "คุณยังไม่ได้เป็นสมาชิก กรุณาติดต่อแอดมิน",
+  suspended: "บัญชีของคุณถูกระงับ กรุณาติดต่อแอดมิน",
+  round_open: "เปิดรอบที่ #{round} แล้ว\nสมาชิกวางเดิมพันได้",
+  round_close: "ปิดรอบที่ #{round} แล้ว\nไม่รับเดิมพันเพิ่ม",
+  round_exists: "มีรอบที่ #{round} ค้างอยู่ (สถานะ: {status})\nต้องสรุปด้วย Y ก่อน",
+  no_open_round: "ตอนนี้ยังไม่เปิดรับเดิมพัน",
+  bet_ok: "รับเดิมพันแล้ว\nคุณ {name}\n{type} +{amount}\n\nรายการของคุณ:\n{summary}\nหักเครดิต: {amount}\nคงเหลือ: {credit} 💰",
+  bet_below_min: "เดิมพันขั้นต่ำ {min}",
+  bet_over_max: "เกินสูงสุดต่อการแทง ({max})\nคุณแทง{type}ไปแล้ว {current}",
+  bet_opposite: "ห้ามลงเสือและมังกรพร้อมกันในรอบเดียวกัน",
+  no_credit: "เครดิตไม่พอ\nคงเหลือ: {credit} 💰",
+  cancel_ok: "ยกเลิกเดิมพันแล้ว คืน {amount} 💰\nคงเหลือ: {credit} 💰",
+  cancel_none: "คุณไม่มีรายการเดิมพันในรอบนี้",
+  cancel_closed: "ไม่มีรอบที่เปิดอยู่ หรือปิดรอบแล้ว ยกเลิกไม่ได้",
+  credit_added: "คุณ {name}\nID: {id}\nเติมเครดิต {amount}\nคงเหลือ: {credit} 💰",
+  credit_deducted: "คุณ {name}\nID: {id}\nหักเครดิต {amount}\nคงเหลือ: {credit} 💰",
+  withdraw_started: "กำลังดำเนินการถอน\nคุณ {name} ถอน {amount} 💰\nคงเหลือ: {credit} 💰",
+  withdraw_busy: "คุณมีรายการถอนที่กำลังดำเนินการอยู่\nกรุณารอแอดมินดำเนินการก่อน",
+  withdraw_below_min: "ถอนขั้นต่ำ {min}",
+  profile: "คุณ: {name}\nID: {id}\nเครดิต: {credit} 💰",
+  register_help: "สมัครสมาชิก พิมพ์แบบนี้:\nชื่อ: ชื่อจริง นามสกุล\nบัญชี: xxxxxxxxxx\nธนาคาร: ชื่อธนาคาร",
+  register_ok: "ลงทะเบียนสำเร็จ\nคุณ {name}\nID: {id}\nเครดิต: 0\n\nเข้ากลุ่มเดิมพันแล้วพิมพ์คำสั่งได้เลย",
+  register_exists: "คุณลงทะเบียนไปแล้ว\nID: {id}",
+  register_bad: "รูปแบบไม่ถูกต้อง\n\nพิมพ์แบบนี้:\nชื่อ: ชื่อจริง นามสกุล\nบัญชี: xxxxxxxxxx (ตัวเลขเท่านั้น)\nธนาคาร: ชื่อธนาคาร",
+  link_ok: "ผูกบัญชีไลน์สำเร็จ\nID: {id}\nเครดิต: {credit} 💰",
+  link_bad: "รหัสผูกบัญชีไม่ถูกต้องหรือหมดอายุ กรุณาติดต่อแอดมิน",
+  link_in_use: "บัญชีไลน์นี้ผูกกับสมาชิกอื่นอยู่แล้ว กรุณาติดต่อแอดมิน",
+  follow: "ยินดีต้อนรับ\n\n{register_help}"
+};
+var MESSAGE_HINTS = {
+  not_member: "ตอบเมื่อคนที่ยังไม่สมัครพิมพ์คำสั่ง",
+  suspended: "ตอบเมื่อบัญชีถูกระงับ",
+  round_open: "{round}",
+  round_close: "{round}",
+  round_exists: "{round} {status}",
+  no_open_round: "",
+  bet_ok: "{name} {type} {amount} {summary} {credit}",
+  bet_below_min: "{min}",
+  bet_over_max: "{max} {type} {current}",
+  bet_opposite: "",
+  no_credit: "{credit}",
+  cancel_ok: "{amount} {credit}",
+  cancel_none: "",
+  cancel_closed: "",
+  credit_added: "{name} {id} {amount} {credit}",
+  credit_deducted: "{name} {id} {amount} {credit}",
+  withdraw_started: "{name} {amount} {credit}",
+  withdraw_busy: "",
+  withdraw_below_min: "{min}",
+  profile: "{name} {id} {credit}",
+  register_help: "",
+  register_ok: "{name} {id}",
+  register_exists: "{id}",
+  register_bad: "",
+  link_ok: "{id} {credit}",
+  link_bad: "",
+  link_in_use: "",
+  follow: "{register_help}"
+};
+var cache = { at: 0, value: {} };
+async function loadMessages(db) {
+  if (Date.now() - cache.at > 1e4) {
+    try {
+      const row = await db.one("settings?key=eq.messages&select=value");
+      cache = { at: Date.now(), value: row?.value || {} };
+    } catch (e) {
+      console.error("loadMessages", e.message);
+      cache.at = Date.now();
+    }
+  }
+  return { ...DEFAULT_MESSAGES, ...cache.value };
+}
+function render(template, vars = {}) {
+  return String(template).replace(/\{(\w+)\}/g, (_, k) => vars[k] === void 0 ? `{${k}}` : vars[k]);
+}
+function fmt(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return String(n);
+  const s = Number.isInteger(v) ? String(v) : v.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+  const [i, d] = s.split(".");
+  return i.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (d ? "." + d : "");
+}
+var TYPE_TH = { tiger: "เสือ", dragon: "มังกร", pair: "คู่", tie: "เสมอ" };
+var RESULT_TH = {
+  มค: "มังกรชนะ + คู่",
+  สค: "เสือชนะ + คู่",
+  เสมอ: "เสมอ + คู่",
+  ส: "เสือชนะ",
+  ม: "มังกรชนะ"
+};
+var STATUS_TH = { open: "เปิดรับเดิมพัน", closed: "ปิดรับแล้ว", settled: "สรุปแล้ว" };
+
+// src/handlers/context.js
+async function makeCtx(env, db, event) {
+  const msgs = await loadMessages(db);
+  const src = event.source || {};
+  const ctx = {
+    env,
+    db,
+    event,
+    userId: src.userId,
+    groupId: src.type === "group" ? src.groupId : src.type === "room" ? src.roomId : null,
+    replyToken: event.replyToken,
+    msgs,
+    // ตอบด้วยข้อความจากแม่แบบ
+    say(key, vars) {
+      return this.send(render(msgs[key] ?? key, vars));
+    },
+    send(messages) {
+      return reply(env, this.replyToken, messages, this.groupId || this.userId);
+    }
+  };
+  return ctx;
+}
+var nameOf = (m) => m?.line_display_name || m?.real_name || m?.member_no || "-";
+async function pushAdminGroup(env, db, text) {
+  try {
+    const g = await db.one("groups?kind=eq.admin&active=eq.true&select=line_group_id&limit=1");
+    if (!g) return false;
+    await push(env, g.line_group_id, text);
+    return true;
+  } catch (e) {
+    console.error("pushAdminGroup", e.message);
+    return false;
+  }
+}
+async function pushMemberGroup(env, db, groupUuid, text) {
+  if (!groupUuid) return false;
+  try {
+    const g = await db.one(`groups?id=eq.${groupUuid}&active=eq.true&select=line_group_id`);
+    if (!g) return false;
+    await push(env, g.line_group_id, text);
+    return true;
+  } catch (e) {
+    console.error("pushMemberGroup", e.message);
+    return false;
+  }
+}
+async function syncProfile(ctx, member) {
+  const stale = !member.profile_synced_at || Date.now() - Date.parse(member.profile_synced_at) > 864e5;
+  if (!stale) return;
+  const p = await getProfile(ctx.env, ctx.userId, ctx.groupId);
+  const patch = { profile_synced_at: (/* @__PURE__ */ new Date()).toISOString() };
+  if (p?.displayName) patch.line_display_name = p.displayName;
+  if (p?.pictureUrl) patch.line_picture_url = p.pictureUrl;
+  await ctx.db.update(`members?id=eq.${member.id}`, patch);
+}
+function creditMessage(msgs, r, { sign, amount }) {
+  return render(sign === "+" ? msgs.credit_added : msgs.credit_deducted, {
+    name: r.name,
+    id: r.member_no,
+    amount: fmt(amount),
+    credit: fmt(r.credit)
+  });
+}
+
+// src/handlers/game.js
+async function openRoundOf(ctx, group) {
+  return ctx.db.one(`rounds?group_id=eq.${group.id}&status=eq.open&select=*&limit=1`);
+}
+async function cmdBet(ctx, group, member, c) {
+  const round = await openRoundOf(ctx, group);
+  if (!round) return ctx.say("no_open_round");
+  const r = await ctx.db.rpc("place_bet", {
+    p_round: round.id,
+    p_member: member.id,
+    p_type: c.type,
+    p_amount: c.amount
+  });
+  if (r.ok) {
+    const summary = r.bets.map((b) => `${TYPE_TH[b.type]}=${fmt(b.amount)}`).join(" | ");
+    return ctx.say("bet_ok", {
+      name: nameOf(member),
+      type: TYPE_TH[c.type],
+      amount: fmt(c.amount),
+      summary,
+      credit: fmt(r.credit)
+    });
+  }
+  switch (r.error) {
+    case "no_credit":
+      return ctx.say("no_credit", { credit: fmt(r.credit) });
+    case "below_min":
+      return ctx.say("bet_below_min", { min: fmt(r.min) });
+    case "over_max":
+      return ctx.say("bet_over_max", { max: fmt(r.max), type: TYPE_TH[c.type], current: fmt(r.current) });
+    case "opposite_bet":
+      return ctx.say("bet_opposite");
+    case "round_closed":
+      return ctx.say("no_open_round");
+    case "suspended":
+      return ctx.say("suspended");
+    default:
+      console.error("place_bet", r);
+      return;
+  }
+}
+async function cmdCancel(ctx, group, member) {
+  const round = await openRoundOf(ctx, group);
+  if (!round) return ctx.say("cancel_closed");
+  const r = await ctx.db.rpc("cancel_bets", { p_round: round.id, p_member: member.id });
+  if (r.ok) return ctx.say("cancel_ok", { amount: fmt(r.refund), credit: fmt(r.credit) });
+  if (r.error === "no_bets") return ctx.say("cancel_none");
+  if (r.error === "round_closed") return ctx.say("cancel_closed");
+}
+async function cmdMe(ctx, group, member) {
+  const fresh = await ctx.db.one(`members?id=eq.${member.id}&select=credit,member_no,line_display_name,real_name`);
+  const lines = [render(ctx.msgs.profile, { name: nameOf(fresh), id: fresh.member_no, credit: fmt(fresh.credit) })];
+  if (group) {
+    const round = await ctx.db.one(`rounds?group_id=eq.${group.id}&status=in.(open,closed)&select=id,round_number&limit=1`);
+    if (round) {
+      const bets = await ctx.db.get(`bets?round_id=eq.${round.id}&member_id=eq.${member.id}&status=eq.active&select=bet_type,amount&order=bet_type`);
+      if (bets.length) {
+        lines.push("", `รายการเดิมพัน รอบ #${round.round_number}`);
+        let total = 0;
+        for (const b of bets) {
+          lines.push(`${TYPE_TH[b.bet_type]}          ${fmt(b.amount)} 💰`);
+          total += Number(b.amount);
+        }
+        lines.push(`หักเครดิตล่วงหน้า    ${fmt(total)} 💰`);
+      }
+    }
+  }
+  return ctx.send(lines.join("\n"));
+}
+async function cmdWithdraw(ctx, group, member, c) {
+  const r = await ctx.db.rpc("request_withdraw", { p_member: member.id, p_amount: c.amount, p_group: group.id });
+  if (r.ok) {
+    await ctx.say("withdraw_started", { name: nameOf(member), amount: fmt(c.amount), credit: fmt(r.credit) });
+    await pushAdminGroup(ctx.env, ctx.db, withdrawNotice(r));
+    return;
+  }
+  switch (r.error) {
+    case "pending_exists":
+      return ctx.say("withdraw_busy");
+    case "no_credit":
+      return ctx.say("no_credit", { credit: fmt(r.credit) });
+    case "below_min_withdraw":
+      return ctx.say("withdraw_below_min", { min: fmt(r.min) });
+    case "suspended":
+      return ctx.say("suspended");
+  }
+}
+function withdrawNotice(r) {
+  return [
+    `🔔 รายการถอนใหม่ #${r.withdrawal_id}`,
+    `สมาชิก: ${r.name} (ID ${r.member_no})`,
+    `ชื่อจริง: ${r.real_name || "-"}`,
+    `ธนาคาร: ${r.bank_name || "-"}`,
+    `เลขบัญชี: ${r.bank_account || "-"}`,
+    `จำนวน: ${fmt(r.amount)} 💰`,
+    "",
+    `ยืนยันโอนแล้วพิมพ์: ยืนยันถอน ${r.withdrawal_id}`,
+    `ยกเลิก (คืนเครดิต): ยกเลิกถอน ${r.withdrawal_id}`
+  ].join("\n");
+}
+async function cmdCredit(ctx, member, c) {
+  const delta = c.sign === "+" ? c.amount : -c.amount;
+  const r = await ctx.db.rpc("adjust_credit", {
+    p_member_no: c.memberNo,
+    p_delta: delta,
+    p_by: `line:${member.member_no}`,
+    p_note: null
+  });
+  if (r.ok) return ctx.send(creditMessage(ctx.msgs, r, c));
+  if (r.error === "no_member") return ctx.send(`ไม่พบสมาชิก ID: ${c.memberNo}`);
+  if (r.error === "no_credit") return ctx.send(`หักไม่ได้ เครดิตคงเหลือมีแค่ ${fmt(r.credit)} 💰`);
+}
+async function cmdOpen(ctx, group) {
+  const r = await ctx.db.rpc("open_round", { p_group: group.id });
+  if (r.ok) return ctx.say("round_open", { round: r.round_number });
+  if (r.error === "round_exists") {
+    return ctx.say("round_exists", { round: r.round_number, status: STATUS_TH[r.status] || r.status });
+  }
+}
+async function cmdClose(ctx, group) {
+  const r = await ctx.db.rpc("close_round", { p_group: group.id });
+  if (r.ok) return ctx.say("round_close", { round: r.round_number });
+  return ctx.send("ไม่มีรอบที่เปิดรับเดิมพันอยู่");
+}
+async function cmdList(ctx, group) {
+  const round = await ctx.db.one(`rounds?group_id=eq.${group.id}&status=in.(open,closed)&select=id,round_number&limit=1`);
+  if (!round) return ctx.send("ไม่มีรอบปัจจุบัน");
+  const bets = await ctx.db.get(
+    `bets?round_id=eq.${round.id}&status=eq.active&select=bet_type,amount,member_id,members(member_no,line_display_name,real_name)&order=created_at`
+  );
+  if (!bets.length) return ctx.send(`รายการเดิมพันรอบที่ #${round.round_number}
+ยังไม่มีรายการ`);
+  const by = /* @__PURE__ */ new Map();
+  const totals = { tiger: 0, dragon: 0, pair: 0, tie: 0 };
+  for (const b of bets) {
+    if (!by.has(b.member_id)) by.set(b.member_id, { name: nameOf(b.members), items: [] });
+    by.get(b.member_id).items.push(`${TYPE_TH[b.bet_type]}=${fmt(b.amount)}`);
+    totals[b.bet_type] += Number(b.amount);
+  }
+  const lines = [`รายการเดิมพันรอบที่ #${round.round_number}`, ""];
+  for (const v of by.values()) lines.push(`คุณ ${v.name}`, v.items.join(" | "), "────────────────");
+  lines.push(
+    `รวม: เสือ=${fmt(totals.tiger)} | มังกร=${fmt(totals.dragon)} | คู่=${fmt(totals.pair)} | เสมอ=${fmt(totals.tie)}`
+  );
+  return ctx.send(lines.join("\n"));
+}
+async function cmdResult(ctx, group, c) {
+  const r = await ctx.db.rpc("set_result", { p_group: group.id, p_result: c.result });
+  if (r.ok) {
+    return ctx.send(
+      `บันทึกผลรอบ #${r.round_number}: ${c.result} (${RESULT_TH[c.result]})
+พิมพ์ Y เพื่อสรุปจ่ายเงิน
+(ถ้าผิด พิมพ์ Cc แล้วพิมพ์ผลใหม่)`
+    );
+  }
+  if (r.error === "still_open") return ctx.send("ยังไม่ปิดรอบ กรุณาพิมพ์ X ก่อน");
+  if (r.error === "no_round") return ctx.send("ไม่มีรอบที่รอประกาศผล");
+}
+async function cmdClear(ctx, group) {
+  const r = await ctx.db.rpc("clear_result", { p_group: group.id });
+  if (r.ok) return ctx.send(`ล้างผลรอบ #${r.round_number} แล้ว
+พิมพ์ผลใหม่ได้ (มค / สค / เสมอ / ส / ม)`);
+  return ctx.send("ไม่มีผลรอบปัจจุบันให้แก้ (หรือสรุปไปแล้ว)");
+}
+async function cmdSettle(ctx, group) {
+  const r = await ctx.db.rpc("settle_round", { p_group: group.id });
+  if (r.error === "no_closed_round") return ctx.send("ไม่มีรอบที่ปิดแล้วสำหรับสรุป\nต้อง X แล้วใส่ผล แล้วค่อย Y");
+  if (r.error === "no_result") return ctx.send(`รอบ #${r.round_number} ยังไม่ได้ใส่ผล (มค / สค / เสมอ / ส / ม)`);
+  if (!r.ok) return;
+  const lines = [`สรุปผลเดิมพัน รอบที่ #${r.round_number}`, `ผล: ${r.result} (${RESULT_TH[r.result]})`, ""];
+  if (!r.members.length) lines.push("ไม่มีรายการเดิมพัน");
+  for (const s of r.members) {
+    const sign = s.net >= 0 ? `+${fmt(s.net)}` : `${fmt(s.net)}`;
+    lines.push(`คุณ ${s.name}`, `${sign}          ${fmt(s.credit)} 💰`, "────────────────");
+  }
+  return ctx.send(lines.join("\n"));
+}
+async function cmdWdList(ctx) {
+  const rows = await ctx.db.get("withdrawals?status=eq.pending&select=id,amount,snapshot,created_at&order=id");
+  if (!rows.length) return ctx.send("ไม่มีรายการถอนที่รอดำเนินการ");
+  const lines = [`รายการถอนรอดำเนินการ (${rows.length})`, ""];
+  for (const w of rows) {
+    const s = w.snapshot || {};
+    lines.push(
+      `#${w.id} ${s.line_name || s.real_name || "-"} (ID ${s.member_no})`,
+      `${s.bank_name || "-"} ${s.bank_account || "-"}`,
+      `จำนวน ${fmt(w.amount)} 💰`,
+      "────────────────"
+    );
+  }
+  return ctx.send(lines.join("\n"));
+}
+async function cmdWdResolve(ctx, member, c, action) {
+  const r = await ctx.db.rpc("resolve_withdraw", { p_id: c.id, p_action: action, p_by: `line:${member.member_no}` });
+  if (r.ok) {
+    return ctx.send(
+      action === "confirm" ? `✅ ยืนยันถอนสำเร็จ #${r.id}
+${r.name} (ID ${r.member_no}) จำนวน ${fmt(r.amount)} 💰` : `✅ ยกเลิกรายการถอนสำเร็จ #${r.id}
+คืนเครดิต ${fmt(r.amount)} 💰 ให้ ${r.name} (ID ${r.member_no})`
+    );
+  }
+  if (r.error === "not_found") return ctx.send(`ไม่พบรายการถอน #${c.id}`);
+  if (r.error === "already_resolved") return ctx.send(`รายการ #${c.id} ดำเนินการไปแล้ว`);
+}
+async function dispatchGame(ctx, group, member, c) {
+  if (group.kind === "admin") {
+    switch (c.cmd) {
+      case "me":
+        return cmdMe(ctx, null, member);
+      case "credit":
+        return cmdCredit(ctx, member, c);
+      case "wd_list":
+        return cmdWdList(ctx);
+      case "wd_confirm":
+        return cmdWdResolve(ctx, member, c, "confirm");
+      case "wd_cancel":
+        return cmdWdResolve(ctx, member, c, "cancel");
+      default:
+        return;
+    }
+  }
+  switch (c.cmd) {
+    case "bet":
+      return cmdBet(ctx, group, member, c);
+    case "cancel":
+      return cmdCancel(ctx, group, member);
+    case "me":
+      return cmdMe(ctx, group, member);
+    case "withdraw":
+      return cmdWithdraw(ctx, group, member, c);
+    case "credit":
+      return cmdCredit(ctx, member, c);
+    case "open":
+      return cmdOpen(ctx, group);
+    case "close":
+      return cmdClose(ctx, group);
+    case "list":
+      return cmdList(ctx, group);
+    case "result":
+      return cmdResult(ctx, group, c);
+    case "clear":
+      return cmdClear(ctx, group);
+    case "settle":
+      return cmdSettle(ctx, group);
+    default:
+      return;
+  }
+}
+
+// src/handlers/oa.js
+async function handleOaFollow(ctx) {
+  const text = render(ctx.msgs.follow, { register_help: ctx.msgs.register_help });
+  return ctx.send(text);
+}
+async function handleOaText(ctx, text) {
+  const { db, userId, msgs } = ctx;
+  const member = await db.one(`members?line_user_id=eq.${encodeURIComponent(userId)}&select=*`);
+  const t = normalize(text);
+  const code = parseLinkCode(t);
+  if (code) {
+    const p = await getProfile(ctx.env, userId);
+    const r = await db.rpc("link_member", {
+      p_code: code,
+      p_line_user_id: userId,
+      p_name: p?.displayName ?? null,
+      p_picture: p?.pictureUrl ?? null
+    });
+    if (r.ok) return ctx.say("link_ok", { id: r.member_no, credit: fmt(r.credit) });
+    return ctx.say(r.error === "line_in_use" ? "link_in_use" : "link_bad");
+  }
+  if (isRegistrationMessage(t)) {
+    if (member) return ctx.say("register_exists", { id: member.member_no });
+    const reg = parseRegistration(t);
+    if (!reg) return ctx.say("register_bad");
+    const p = await getProfile(ctx.env, userId);
+    try {
+      const [row] = await db.insert("members", {
+        line_user_id: userId,
+        line_display_name: p?.displayName ?? null,
+        line_picture_url: p?.pictureUrl ?? null,
+        profile_synced_at: (/* @__PURE__ */ new Date()).toISOString(),
+        real_name: reg.realName,
+        bank_name: reg.bankName,
+        bank_account: reg.bankAccount
+      });
+      return ctx.say("register_ok", { name: nameOf(row), id: row.member_no });
+    } catch (e) {
+      const again = await db.one(`members?line_user_id=eq.${encodeURIComponent(userId)}&select=member_no`);
+      if (again) return ctx.say("register_exists", { id: again.member_no });
+      throw e;
+    }
+  }
+  if (!member) return ctx.say("register_help");
+  if (t === "ช") {
+    return ctx.say("profile", { name: nameOf(member), id: member.member_no, credit: fmt(member.credit) });
+  }
+}
+
+// src/handlers/webhook.js
+async function handleWebhook(request, env, ctx) {
+  const bodyText = await request.text();
+  const ok = await verifySignature(bodyText, request.headers.get("x-line-signature") || "", env.LINE_CHANNEL_SECRET);
+  if (!ok) return new Response("Invalid signature", { status: 401 });
+  let body;
+  try {
+    body = JSON.parse(bodyText);
+  } catch {
+    return new Response("Bad Request", { status: 400 });
+  }
+  ctx.waitUntil(processEvents(body.events || [], env));
+  return new Response("OK");
+}
+async function processEvents(events, env) {
+  const db = createDb(env);
+  for (const event of events) {
+    try {
+      if (event.deliveryContext?.isRedelivery) continue;
+      await processEvent(event, env, db);
+    } catch (err) {
+      console.error("event error:", err?.message || err);
+    }
+  }
+}
+async function processEvent(event, env, db) {
+  const srcType = event.source?.type;
+  if (event.type === "join" && srcType === "group") {
+    await registerGroup(db, event.source.groupId);
+    return;
+  }
+  if (event.type === "follow" && srcType === "user") {
+    return handleOaFollow(await makeCtx(env, db, event));
+  }
+  if (event.type !== "message" || event.message?.type !== "text") return;
+  const text = event.message.text || "";
+  if (srcType === "user") {
+    return handleOaText(await makeCtx(env, db, event), text);
+  }
+  if (srcType !== "group") return;
+  const c = parseCommand(text);
+  if (!c) return;
+  const group = await registerGroup(db, event.source.groupId);
+  if (!group?.active) return;
+  const userId = event.source.userId;
+  if (!userId) return;
+  const member = await db.one(`members?line_user_id=eq.${encodeURIComponent(userId)}&select=*`);
+  const ctx = await makeCtx(env, db, event);
+  if (!member) {
+    if (MEMBER_COMMANDS.has(c.cmd)) await ctx.say("not_member");
+    return;
+  }
+  if (member.status === "suspended") {
+    if (MEMBER_COMMANDS.has(c.cmd)) await ctx.say("suspended");
+    return;
+  }
+  if (ADMIN_COMMANDS.has(c.cmd) && !member.is_admin) return;
+  await dispatchGame(ctx, group, member, c);
+  try {
+    if (group.kind === "game" && member.last_group_id !== group.id) {
+      await db.update(`members?id=eq.${member.id}`, { last_group_id: group.id });
+    }
+    await syncProfile(ctx, member);
+  } catch (e) {
+    console.error("post-command", e.message);
+  }
+}
+async function registerGroup(db, lineGroupId) {
+  const q = `groups?line_group_id=eq.${encodeURIComponent(lineGroupId)}&select=*`;
+  const found = await db.one(q);
+  if (found) return found;
+  try {
+    const [row] = await db.insert("groups", { line_group_id: lineGroupId, name: null, active: false });
+    await db.insert("notifications", {
+      kind: "group",
+      title: "บอทเข้ากลุ่มใหม่",
+      body: "ไปที่หน้า กลุ่ม เพื่อตั้งชื่อและเปิดใช้งาน",
+      data: { group_id: row.id }
+    });
+    return row;
+  } catch {
+    return db.one(q);
+  }
+}
+
+// src/api.js
+var json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+var fail = (status, error) => json({ error }, status);
+async function authToken(env, path, body) {
+  const res = await fetch(`${env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/${path}`, {
+    method: "POST",
+    headers: { apikey: env.SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  return { ok: res.ok, data: await res.json().catch(() => ({})) };
+}
+async function verifyAdmin(env, db, request) {
+  const token = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  if (!token) return null;
+  const res = await fetch(`${env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/user`, {
+    headers: { apikey: env.SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` }
+  });
+  if (!res.ok) return null;
+  const user = await res.json();
+  const row = await db.one(`admin_users?user_id=eq.${user.id}&select=user_id`);
+  return row ? { id: user.id, email: user.email } : null;
+}
+var num = (v, name, { min = 0, max = 1e9 } = {}) => {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < min || n > max) throw new HttpError(400, `ค่า ${name} ไม่ถูกต้อง`);
+  return n;
+};
+var HttpError = class extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+};
+async function handleApi(request, env, ctx) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/^\/api/, "").replace(/\/$/, "") || "/";
+  const method = request.method;
+  const db = createDb(env);
+  try {
+    if (path === "/login" && method === "POST") {
+      const { email, password } = await request.json();
+      const r = await authToken(env, "token?grant_type=password", { email, password });
+      if (!r.ok) return fail(401, "อีเมลหรือรหัสผ่านไม่ถูกต้อง");
+      const admin2 = await db.one(`admin_users?user_id=eq.${r.data.user.id}&select=user_id`);
+      if (!admin2) return fail(403, "บัญชีนี้ยังไม่ได้รับสิทธิ์แอดมิน (ดูขั้นตอนใน README)");
+      return json({ access_token: r.data.access_token, refresh_token: r.data.refresh_token, email: r.data.user.email });
+    }
+    if (path === "/refresh" && method === "POST") {
+      const { refresh_token } = await request.json();
+      const r = await authToken(env, "token?grant_type=refresh_token", { refresh_token });
+      if (!r.ok) return fail(401, "หมดเวลา กรุณาล็อกอินใหม่");
+      return json({ access_token: r.data.access_token, refresh_token: r.data.refresh_token });
+    }
+    if (path === "/slip2go/webhook" && method === "POST") {
+      return fail(503, "slip2go disabled");
+    }
+    const admin = await verifyAdmin(env, db, request);
+    if (!admin) return fail(401, "unauthorized");
+    const by = `web:${admin.email}`;
+    let m;
+    if (path === "/me") return json({ email: admin.email });
+    if (path === "/dashboard") {
+      const stats = await db.rpc("dashboard_stats");
+      const recent = await db.get("withdrawals?status=eq.pending&select=*,members(member_no,line_display_name,real_name)&order=id&limit=5");
+      return json({ ...stats, pending: recent });
+    }
+    if (path === "/members" && method === "GET") {
+      const q = safeFilter(url.searchParams.get("q"));
+      const limit = Math.min(Number(url.searchParams.get("limit")) || 50, 200);
+      const offset = Number(url.searchParams.get("offset")) || 0;
+      let f = "";
+      if (q) {
+        f = `&or=(member_no.ilike.*${q}*,line_display_name.ilike.*${q}*,real_name.ilike.*${q}*,bank_account.ilike.*${q}*)`;
+      }
+      const rows = await db.get(`members?select=*&order=member_no${f}&limit=${limit}&offset=${offset}`);
+      return json(rows.map(({ link_code, ...r }) => r));
+    }
+    if (path === "/members" && method === "POST") {
+      const b = await request.json();
+      const real_name = String(b.real_name || "").trim();
+      const bank_name = String(b.bank_name || "").trim();
+      const bank_account = String(b.bank_account || "").replace(/[\s-]/g, "");
+      if (!real_name || !bank_name || !/^\d{6,20}$/.test(bank_account)) {
+        return fail(400, "กรอกชื่อ ธนาคาร และเลขบัญชี (ตัวเลข 6-20 หลัก) ให้ครบ");
+      }
+      const [row] = await db.insert("members", {
+        real_name,
+        bank_name,
+        bank_account,
+        line_display_name: String(b.line_display_name || "").trim() || null
+      });
+      return json(row, 201);
+    }
+    if ((m = path.match(/^\/members\/([0-9a-f-]{36})$/)) && method === "PATCH") {
+      const b = await request.json();
+      const patch = { updated_at: (/* @__PURE__ */ new Date()).toISOString() };
+      for (const k of ["real_name", "bank_name", "bank_account", "line_display_name"]) {
+        if (k in b) patch[k] = String(b[k] ?? "").trim() || null;
+      }
+      if (patch.bank_account && !/^\d{6,20}$/.test(patch.bank_account.replace(/[\s-]/g, ""))) {
+        return fail(400, "เลขบัญชีต้องเป็นตัวเลข 6-20 หลัก");
+      }
+      if (patch.bank_account) patch.bank_account = patch.bank_account.replace(/[\s-]/g, "");
+      if ("is_admin" in b) patch.is_admin = !!b.is_admin;
+      if ("status" in b) {
+        if (!["active", "suspended"].includes(b.status)) return fail(400, "status ไม่ถูกต้อง");
+        patch.status = b.status;
+      }
+      const [row] = await db.update(`members?id=eq.${m[1]}`, patch);
+      return row ? json(row) : fail(404, "ไม่พบสมาชิก");
+    }
+    if ((m = path.match(/^\/members\/([0-9a-f-]{36})\/link-code$/)) && method === "POST") {
+      const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).padStart(6, "0");
+      const expires = new Date(Date.now() + 24 * 36e5).toISOString();
+      const [row] = await db.update(`members?id=eq.${m[1]}`, { link_code: code, link_code_expires: expires });
+      return row ? json({ code, expires }) : fail(404, "ไม่พบสมาชิก");
+    }
+    if ((m = path.match(/^\/members\/([0-9a-f-]{36})\/credit$/)) && method === "POST") {
+      const b = await request.json();
+      const amount = num(b.amount, "จำนวน", { min: 0.01, max: 1e8 });
+      const sign = b.op === "sub" ? "-" : "+";
+      const mem = await db.one(`members?id=eq.${m[1]}&select=member_no`);
+      if (!mem) return fail(404, "ไม่พบสมาชิก");
+      const r = await db.rpc("adjust_credit", {
+        p_member_no: mem.member_no,
+        p_delta: sign === "+" ? amount : -amount,
+        p_by: by,
+        p_note: String(b.note || "").slice(0, 200) || null
+      });
+      if (!r.ok) return fail(400, r.error === "no_credit" ? `เครดิตไม่พอ (คงเหลือ ${fmt(r.credit)})` : r.error);
+      let notified = false;
+      if (b.notify !== false) {
+        const msgs = await loadMessages(db);
+        const text = render(sign === "+" ? msgs.credit_added : msgs.credit_deducted, {
+          name: r.name,
+          id: r.member_no,
+          amount: fmt(amount),
+          credit: fmt(r.credit)
+        });
+        notified = await pushMemberGroup(env, db, r.last_group_id, text);
+      }
+      return json({ ...r, notified });
+    }
+    if ((m = path.match(/^\/members\/([0-9a-f-]{36})\/history$/)) && method === "GET") {
+      const [tx, wd] = await Promise.all([
+        db.get(`transactions?member_id=eq.${m[1]}&select=*&order=id.desc&limit=200`),
+        db.get(`withdrawals?member_id=eq.${m[1]}&select=*&order=id.desc&limit=100`)
+      ]);
+      return json({ transactions: tx, withdrawals: wd });
+    }
+    if (path === "/withdrawals" && method === "GET") {
+      const st = url.searchParams.get("status") || "pending";
+      const f = ["pending", "done", "cancelled"].includes(st) ? `&status=eq.${st}` : "";
+      const rows = await db.get(
+        `withdrawals?select=*,members(member_no,line_display_name,real_name,bank_name,bank_account),groups(name)&order=id.desc&limit=200${f}`
+      );
+      return json(rows);
+    }
+    if ((m = path.match(/^\/withdrawals\/(\d+)\/resolve$/)) && method === "POST") {
+      const { action } = await request.json();
+      const r = await db.rpc("resolve_withdraw", { p_id: Number(m[1]), p_action: action, p_by: by });
+      if (!r.ok) return fail(400, r.error === "already_resolved" ? "รายการนี้ดำเนินการไปแล้ว" : r.error);
+      const text = action === "confirm" ? `✅ ยืนยันถอนสำเร็จ #${r.id}
+${r.name} (ID ${r.member_no}) จำนวน ${fmt(r.amount)} 💰
+โดย ${admin.email} (เว็บ)` : `✅ ยกเลิกรายการถอนสำเร็จ #${r.id}
+คืนเครดิต ${fmt(r.amount)} 💰 ให้ ${r.name} (ID ${r.member_no})
+โดย ${admin.email} (เว็บ)`;
+      ctx.waitUntil(pushAdminGroup(env, db, text));
+      return json(r);
+    }
+    if (path === "/rounds" && method === "GET") {
+      const gid = url.searchParams.get("group_id");
+      const f = gid && /^[0-9a-f-]{36}$/.test(gid) ? `&group_id=eq.${gid}` : "";
+      return json(await db.get(`rounds?select=*,groups(name)&order=opened_at.desc&limit=100${f}`));
+    }
+    if ((m = path.match(/^\/rounds\/([0-9a-f-]{36})$/)) && method === "GET") {
+      const [round, bets] = await Promise.all([
+        db.one(`rounds?id=eq.${m[1]}&select=*,groups(name)`),
+        db.get(`bets?round_id=eq.${m[1]}&select=*,members(member_no,line_display_name,real_name)&order=created_at`)
+      ]);
+      return round ? json({ round, bets }) : fail(404, "ไม่พบรอบ");
+    }
+    if (path === "/groups" && method === "GET") {
+      return json(await db.get("groups?select=*&order=created_at"));
+    }
+    if (path === "/groups" && method === "POST") {
+      const b = await request.json();
+      const id = String(b.line_group_id || "").trim();
+      if (!/^C[0-9a-f]{32}$/i.test(id)) return fail(400, "LINE Group ID ต้องขึ้นต้นด้วย C ตามด้วย 32 ตัวอักษร");
+      const [row] = await db.insert("groups", {
+        line_group_id: id,
+        name: String(b.name || "").trim() || null,
+        kind: b.kind === "admin" ? "admin" : "game",
+        active: b.active !== false
+      });
+      return json(row, 201);
+    }
+    if ((m = path.match(/^\/groups\/([0-9a-f-]{36})$/)) && method === "PATCH") {
+      const b = await request.json();
+      const patch = {};
+      if ("name" in b) patch.name = String(b.name || "").trim() || null;
+      if ("kind" in b) {
+        if (!["game", "admin"].includes(b.kind)) return fail(400, "kind ไม่ถูกต้อง");
+        patch.kind = b.kind;
+      }
+      if ("active" in b) patch.active = !!b.active;
+      if ("overrides" in b) patch.overrides = cleanOverrides(b.overrides);
+      const [row] = await db.update(`groups?id=eq.${m[1]}`, patch);
+      return row ? json(row) : fail(404, "ไม่พบกลุ่ม");
+    }
+    if (path === "/transactions" && method === "GET") {
+      const p = url.searchParams;
+      let f = "";
+      if (p.get("type") && /^[a-z_]+$/.test(p.get("type"))) f += `&type=eq.${p.get("type")}`;
+      if (p.get("member_no") && /^\d+$/.test(p.get("member_no"))) {
+        const mem = await db.one(`members?member_no=eq.${p.get("member_no")}&select=id`);
+        if (!mem) return json([]);
+        f += `&member_id=eq.${mem.id}`;
+      }
+      const before = Number(p.get("before"));
+      if (before) f += `&id=lt.${before}`;
+      return json(await db.get(
+        `transactions?select=*,members(member_no,line_display_name,real_name)&order=id.desc&limit=100${f}`
+      ));
+    }
+    if (path === "/settings" && method === "GET") {
+      const rows = await db.get("settings?select=key,value");
+      const s = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+      return json({
+        rates: s.rates,
+        limits: s.limits,
+        slip2go: s.slip2go,
+        messages: { ...DEFAULT_MESSAGES, ...s.messages || {} },
+        message_defaults: DEFAULT_MESSAGES,
+        message_hints: MESSAGE_HINTS
+      });
+    }
+    if (path === "/settings" && method === "PUT") {
+      const b = await request.json();
+      const rows = [];
+      if (b.rates) {
+        const rates = {};
+        for (const k of ["tiger", "dragon", "pair", "tie"]) rates[k] = num(b.rates[k], `อัตราจ่าย ${k}`, { min: 0, max: 1e4 });
+        rows.push({ key: "rates", value: rates });
+      }
+      if (b.limits) {
+        rows.push({ key: "limits", value: {
+          min_bet: num(b.limits.min_bet, "เดิมพันขั้นต่ำ"),
+          max_bet: num(b.limits.max_bet, "เดิมพันสูงสุด"),
+          min_withdraw: num(b.limits.min_withdraw, "ถอนขั้นต่ำ", { min: 0.01 })
+        } });
+      }
+      if (b.messages) {
+        const msgs = {};
+        for (const [k, v] of Object.entries(b.messages)) {
+          if (k in DEFAULT_MESSAGES && typeof v === "string" && v.trim() && v !== DEFAULT_MESSAGES[k]) {
+            msgs[k] = v.slice(0, 1e3);
+          }
+        }
+        rows.push({ key: "messages", value: msgs });
+      }
+      if (b.slip2go) rows.push({ key: "slip2go", value: { enabled: false } });
+      if (rows.length) {
+        await db.upsert("settings", rows.map((r) => ({ ...r, updated_at: (/* @__PURE__ */ new Date()).toISOString() })), "key");
+      }
+      return json({ ok: true });
+    }
+    if (path === "/notifications" && method === "GET") {
+      const unread = url.searchParams.get("unread") === "1" ? "&is_read=eq.false" : "";
+      const rows = await db.get(`notifications?select=*&order=id.desc&limit=30${unread}`);
+      const cnt = await db.get("notifications?is_read=eq.false&select=id");
+      return json({ items: rows, unread: cnt.length });
+    }
+    if (path === "/notifications/read" && method === "POST") {
+      const { ids } = await request.json().catch(() => ({}));
+      const f = Array.isArray(ids) && ids.length ? `id=in.(${ids.map(Number).filter(Number.isFinite).join(",")})` : "is_read=eq.false";
+      await db.update(`notifications?${f}`, { is_read: true });
+      return json({ ok: true });
+    }
+    return fail(404, "not found");
+  } catch (e) {
+    if (e instanceof HttpError) return fail(e.status, e.message);
+    console.error("api error", e?.message || e);
+    const dup = String(e?.body || "").includes("23505");
+    return fail(dup ? 409 : 500, dup ? "ข้อมูลซ้ำในระบบ" : "เกิดข้อผิดพลาดในระบบ");
+  }
+}
+function cleanOverrides(o) {
+  const out = {};
+  if (!o || typeof o !== "object") return out;
+  if (o.rates && typeof o.rates === "object") {
+    const rates = {};
+    for (const k of ["tiger", "dragon", "pair", "tie"]) {
+      if (o.rates[k] !== "" && o.rates[k] != null) rates[k] = num(o.rates[k], `อัตราจ่าย ${k}`, { max: 1e4 });
+    }
+    if (Object.keys(rates).length) out.rates = rates;
+  }
+  for (const k of ["min_bet", "max_bet"]) {
+    if (o[k] !== "" && o[k] != null) out[k] = num(o[k], k);
+  }
+  return out;
+}
+
+// src/web.generated.js
+var WEB = { "/": { "type": "text/html; charset=utf-8", "body": '<!doctype html>\n<html lang="th">\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n  <meta name="robots" content="noindex, nofollow">\n  <title>เสือมังกร แอดมิน</title>\n  <link rel="stylesheet" href="/style.css">\n</head>\n<body>\n  <div id="login" class="login hidden">\n    <form id="loginForm" class="card login-card">\n      <h1>🐯 เสือมังกร 🐉</h1>\n      <p class="muted">เข้าสู่ระบบแอดมิน</p>\n      <label>อีเมล<input name="email" type="email" autocomplete="username" required></label>\n      <label>รหัสผ่าน<input name="password" type="password" autocomplete="current-password" required></label>\n      <p id="loginError" class="error"></p>\n      <button class="btn primary" type="submit">เข้าสู่ระบบ</button>\n    </form>\n  </div>\n\n  <div id="app" class="app hidden">\n    <aside class="side">\n      <div class="brand">🐯 เสือมังกร 🐉</div>\n      <nav id="nav"></nav>\n      <div class="side-foot">\n        <span id="who" class="muted"></span>\n        <button id="logout" class="btn small">ออกจากระบบ</button>\n      </div>\n    </aside>\n    <main class="main">\n      <header class="top">\n        <h2 id="title"></h2>\n        <button id="bell" class="btn bell" title="แจ้งเตือน">🔔<span id="bellCount" class="badge hidden">0</span></button>\n      </header>\n      <div id="notifPanel" class="notif hidden"></div>\n      <section id="view"></section>\n    </main>\n  </div>\n\n  <div id="modalRoot"></div>\n  <div id="toasts"></div>\n  <script src="/app.js" type="module"></script>\n</body>\n</html>\n' }, "/index.html": { "type": "text/html; charset=utf-8", "body": '<!doctype html>\n<html lang="th">\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n  <meta name="robots" content="noindex, nofollow">\n  <title>เสือมังกร แอดมิน</title>\n  <link rel="stylesheet" href="/style.css">\n</head>\n<body>\n  <div id="login" class="login hidden">\n    <form id="loginForm" class="card login-card">\n      <h1>🐯 เสือมังกร 🐉</h1>\n      <p class="muted">เข้าสู่ระบบแอดมิน</p>\n      <label>อีเมล<input name="email" type="email" autocomplete="username" required></label>\n      <label>รหัสผ่าน<input name="password" type="password" autocomplete="current-password" required></label>\n      <p id="loginError" class="error"></p>\n      <button class="btn primary" type="submit">เข้าสู่ระบบ</button>\n    </form>\n  </div>\n\n  <div id="app" class="app hidden">\n    <aside class="side">\n      <div class="brand">🐯 เสือมังกร 🐉</div>\n      <nav id="nav"></nav>\n      <div class="side-foot">\n        <span id="who" class="muted"></span>\n        <button id="logout" class="btn small">ออกจากระบบ</button>\n      </div>\n    </aside>\n    <main class="main">\n      <header class="top">\n        <h2 id="title"></h2>\n        <button id="bell" class="btn bell" title="แจ้งเตือน">🔔<span id="bellCount" class="badge hidden">0</span></button>\n      </header>\n      <div id="notifPanel" class="notif hidden"></div>\n      <section id="view"></section>\n    </main>\n  </div>\n\n  <div id="modalRoot"></div>\n  <div id="toasts"></div>\n  <script src="/app.js" type="module"></script>\n</body>\n</html>\n' }, "/style.css": { "type": "text/css; charset=utf-8", "body": ':root {\n  --bg: #f4f2ee; --panel: #ffffff; --ink: #1f1d1a; --muted: #77716a; --line: #e4dfd7;\n  --accent: #b3261e; --accent-ink: #ffffff; --gold: #b9842a;\n  --ok: #1f7a4d; --warn: #b9842a; --bad: #b3261e; --soft: #f0ece5;\n  --radius: 10px; --shadow: 0 1px 2px rgba(0,0,0,.06), 0 4px 14px rgba(0,0,0,.05);\n}\n@media (prefers-color-scheme: dark) {\n  :root {\n    --bg: #151412; --panel: #1f1d1a; --ink: #f0ece5; --muted: #a39c92; --line: #34312c;\n    --accent: #e0584f; --accent-ink: #1a0b0a; --gold: #d9a74a; --soft: #2a2723;\n    --ok: #4cc58a; --warn: #d9a74a; --bad: #ef7a72; --shadow: none;\n  }\n}\n* { box-sizing: border-box; }\nhtml, body { margin: 0; }\nbody { background: var(--bg); color: var(--ink); font: 15px/1.5 "Sarabun", "Noto Sans Thai", system-ui, -apple-system, "Segoe UI", sans-serif; }\n.hidden { display: none !important; }\n.muted { color: var(--muted); }\n.error { color: var(--bad); min-height: 1.2em; margin: 0; }\n.num { text-align: right; font-variant-numeric: tabular-nums; }\n\n/* layout */\n.app { display: grid; grid-template-columns: 220px 1fr; min-height: 100vh; }\n.side { background: var(--panel); border-right: 1px solid var(--line); padding: 16px 12px; display: flex; flex-direction: column; gap: 8px; position: sticky; top: 0; height: 100vh; }\n.brand { font-weight: 700; font-size: 18px; padding: 4px 8px 12px; }\n#nav { display: flex; flex-direction: column; gap: 2px; flex: 1; }\n#nav a { display: flex; align-items: center; gap: 8px; padding: 9px 10px; border-radius: 8px; color: var(--ink); text-decoration: none; }\n#nav a:hover { background: var(--soft); }\n#nav a.on { background: var(--accent); color: var(--accent-ink); }\n#nav .badge { margin-left: auto; }\n.side-foot { display: flex; flex-direction: column; gap: 6px; font-size: 13px; padding: 8px; }\n.main { padding: 20px 24px 60px; min-width: 0; }\n.top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }\n.top h2 { margin: 0; font-size: 22px; }\n\n/* components */\n.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); }\n.grid { display: grid; gap: 12px; }\n.stats { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); margin-bottom: 16px; }\n.stat .k { color: var(--muted); font-size: 13px; }\n.stat .v { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }\n.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }\n.row.between { justify-content: space-between; }\n.spacer { height: 12px; }\nh3 { margin: 0 0 10px; font-size: 16px; }\n\n.btn { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 8px 14px; border-radius: 8px; cursor: pointer; }\n.btn:hover { background: var(--soft); }\n.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }\n.btn.primary:hover { filter: brightness(1.08); }\n.btn.ok { background: var(--ok); color: #fff; border-color: var(--ok); }\n.btn.danger { color: var(--bad); border-color: var(--bad); }\n.btn.small { padding: 4px 10px; font-size: 13px; }\n.btn:disabled { opacity: .5; cursor: default; }\n.bell { position: relative; }\n.badge { background: var(--accent); color: var(--accent-ink); border-radius: 999px; font-size: 11px; padding: 1px 7px; font-weight: 700; }\n.bell .badge { position: absolute; top: -6px; right: -6px; }\n\ninput, select, textarea { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; }\ntextarea { min-height: 84px; resize: vertical; }\ninput:focus, select:focus, textarea:focus { outline: 2px solid var(--gold); outline-offset: 0; }\nlabel { display: block; font-size: 13px; color: var(--muted); margin-bottom: 10px; }\nlabel input, label select, label textarea { margin-top: 4px; color: var(--ink); font-size: 15px; }\nlabel.check { display: flex; align-items: center; gap: 8px; color: var(--ink); }\nlabel.check input { width: auto; margin: 0; }\n\n.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }\ntable { width: 100%; border-collapse: collapse; }\nth, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }\nth { font-size: 12px; color: var(--muted); font-weight: 600; background: var(--soft); white-space: nowrap; }\ntr:last-child td { border-bottom: none; }\ntr.click { cursor: pointer; }\ntr.click:hover td { background: var(--soft); }\n.empty { padding: 28px; text-align: center; color: var(--muted); }\n\n.pill { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--soft); }\n.pill.ok { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }\n.pill.warn { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }\n.pill.bad { background: color-mix(in srgb, var(--bad) 16%, transparent); color: var(--bad); }\n.pos { color: var(--ok); font-weight: 600; }\n.neg { color: var(--bad); font-weight: 600; }\n.tabs { display: flex; gap: 4px; margin-bottom: 12px; flex-wrap: wrap; }\n.tabs button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 6px 14px; border-radius: 999px; cursor: pointer; }\n.tabs button.on { background: var(--ink); color: var(--bg); border-color: var(--ink); }\n.form-grid { display: grid; gap: 0 12px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }\n.hint { font-size: 12px; color: var(--muted); margin-top: 2px; }\n.copy { font-family: ui-monospace, Menlo, monospace; background: var(--soft); padding: 2px 6px; border-radius: 6px; user-select: all; }\n\n/* login */\n.login { min-height: 100vh; display: grid; place-items: center; padding: 16px; }\n.login-card { width: min(380px, 100%); }\n.login-card h1 { margin: 0 0 2px; font-size: 24px; }\n.login-card .btn { width: 100%; }\n\n/* modal / toast / notif */\n#modalRoot .backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: grid; place-items: center; padding: 16px; z-index: 50; }\n.modal { width: min(560px, 100%); max-height: 92vh; overflow: auto; background: var(--panel); border-radius: 14px; padding: 20px; border: 1px solid var(--line); }\n.modal.wide { width: min(900px, 100%); }\n.modal h3 { font-size: 18px; }\n.modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; flex-wrap: wrap; }\n#toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 80; }\n.toast { background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 10px; box-shadow: 0 6px 20px rgba(0,0,0,.25); max-width: 340px; }\n.toast.bad { background: var(--bad); color: #fff; }\n.notif { position: absolute; right: 24px; top: 64px; width: min(380px, calc(100vw - 32px)); z-index: 40; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.2); max-height: 70vh; overflow: auto; }\n.notif .item { padding: 10px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }\n.notif .item.unread { background: color-mix(in srgb, var(--gold) 12%, transparent); }\n.notif .item:hover { background: var(--soft); }\n.notif .head { padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; font-weight: 600; }\n.main { position: relative; }\n\n@media (max-width: 760px) {\n  .app { grid-template-columns: 1fr; align-content: start; }\n  .side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; padding: 8px; border-right: none; border-bottom: 1px solid var(--line); }\n  .brand { padding: 4px 8px; }\n  #nav { flex-direction: row; flex-wrap: wrap; flex: 1 1 100%; order: 3; }\n  #nav a { padding: 6px 10px; }\n  .side-foot { flex-direction: row; align-items: center; margin-left: auto; padding: 0; }\n  .main { padding: 14px 12px 60px; }\n  .notif { right: 12px; }\n}\n' }, "/app.js": { "type": "text/javascript; charset=utf-8", "body": '// เว็บแอดมิน (ไม่มี dependency) — เรียก /api/* ของ Worker\nconst $ = (s, el = document) => el.querySelector(s);\nconst esc = (s) => String(s ?? "").replace(/[&<>"\']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", \'"\': "&quot;", "\'": "&#39;" }[c]));\nconst fmt = (n) => {\n  const v = Number(n);\n  if (!Number.isFinite(v)) return "-";\n  return v.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });\n};\nconst dt = (s) => (s ? new Date(s).toLocaleString("th-TH", { dateStyle: "short", timeStyle: "short" }) : "-");\nconst nameOf = (m) => m?.line_display_name || m?.real_name || m?.member_no || "-";\n\nconst TX_TH = {\n  topup: "เติมเครดิต", slip_topup: "เติมจากสลิป", deduct: "หักเครดิต", bet: "เดิมพัน", refund: "คืนเดิมพัน",\n  win: "ชนะ", withdraw: "ถอน", withdraw_refund: "คืนเครดิตถอน",\n};\nconst TYPE_TH = { tiger: "เสือ", dragon: "มังกร", pair: "คู่", tie: "เสมอ" };\nconst RESULT_TH = { มค: "มังกร+คู่", สค: "เสือ+คู่", เสมอ: "เสมอ+คู่", ส: "เสือ", ม: "มังกร" };\nconst ROUND_TH = { open: "เปิดรับ", closed: "ปิดรับ", settled: "สรุปแล้ว" };\n\n// ---------- storage / auth ----------\nconst store = {\n  get(k) { try { return localStorage.getItem(k); } catch { return null; } },\n  set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* ignore */ } },\n};\nlet auth = { access: store.get("at"), refresh: store.get("rt"), email: store.get("em") };\nconst saveAuth = (a) => { auth = a; store.set("at", a.access); store.set("rt", a.refresh); store.set("em", a.email); };\n\nasync function api(path, { method = "GET", body } = {}, retry = true) {\n  const res = await fetch("/api" + path, {\n    method,\n    headers: { "Content-Type": "application/json", ...(auth.access ? { Authorization: `Bearer ${auth.access}` } : {}) },\n    body: body === undefined ? undefined : JSON.stringify(body),\n  });\n  if (res.status === 401 && retry && auth.refresh) {\n    const r = await fetch("/api/refresh", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refresh_token: auth.refresh }) });\n    if (r.ok) {\n      const d = await r.json();\n      saveAuth({ ...auth, access: d.access_token, refresh: d.refresh_token });\n      return api(path, { method, body }, false);\n    }\n  }\n  if (res.status === 401) { logout(); throw new Error("หมดเวลา กรุณาล็อกอินใหม่"); }\n  const data = await res.json().catch(() => ({}));\n  if (!res.ok) throw new Error(data.error || `error ${res.status}`);\n  return data;\n}\n\nfunction logout() {\n  saveAuth({ access: null, refresh: null, email: null });\n  stopTimers();\n  $("#app").classList.add("hidden");\n  $("#login").classList.remove("hidden");\n}\n\n// ---------- ui helpers ----------\nfunction toast(msg, bad = false) {\n  const el = document.createElement("div");\n  el.className = "toast" + (bad ? " bad" : "");\n  el.textContent = msg;\n  $("#toasts").append(el);\n  setTimeout(() => el.remove(), bad ? 6000 : 3500);\n}\nconst guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, true); } };\n\nfunction modal(html, { wide = false } = {}) {\n  const root = $("#modalRoot");\n  root.innerHTML = `<div class="backdrop"><div class="modal ${wide ? "wide" : ""}">${html}</div></div>`;\n  const close = () => { root.innerHTML = ""; };\n  $(".backdrop", root).addEventListener("mousedown", (e) => { if (e.target.classList.contains("backdrop")) close(); });\n  return { el: $(".modal", root), close };\n}\nconst confirmBox = (text) => window.confirm(text);\n\nfunction table(heads, rows, { empty = "ไม่มีข้อมูล", clickable = false } = {}) {\n  if (!rows.length) return `<div class="table-wrap"><div class="empty">${esc(empty)}</div></div>`;\n  return `<div class="table-wrap"><table><thead><tr>${heads.map((h) => `<th class="${h.num ? "num" : ""}">${esc(h.t ?? h)}</th>`).join("")}</tr></thead>\n  <tbody>${rows.map((r) => `<tr class="${clickable ? "click" : ""}" ${r.attrs || ""}>${r.cells.map((c, i) => `<td class="${heads[i]?.num ? "num" : ""}">${c}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;\n}\n\nconst pill = (t, kind = "") => `<span class="pill ${kind}">${esc(t)}</span>`;\nconst money = (n, signed = false) => {\n  const v = Number(n);\n  const cls = signed ? (v >= 0 ? "pos" : "neg") : "";\n  return `<span class="${cls}">${signed && v > 0 ? "+" : ""}${fmt(v)}</span>`;\n};\n\n// ---------- pages ----------\nconst PAGES = [\n  { id: "dashboard", t: "ภาพรวม", icon: "📊" },\n  { id: "members", t: "สมาชิก", icon: "👥" },\n  { id: "withdrawals", t: "รายการถอน", icon: "💸" },\n  { id: "rounds", t: "รอบและเดิมพัน", icon: "🎲" },\n  { id: "groups", t: "กลุ่ม", icon: "💬" },\n  { id: "transactions", t: "ธุรกรรม", icon: "🧾" },\n  { id: "settings", t: "ตั้งค่า", icon: "⚙️" },\n];\nlet timers = [];\nconst stopTimers = () => { timers.forEach(clearInterval); timers = []; };\n\nasync function pageDashboard(view) {\n  const render = async () => {\n    const d = await api("/dashboard");\n    view.innerHTML = `\n      <div class="grid stats">\n        <div class="card stat"><div class="k">สมาชิก</div><div class="v">${fmt(d.members)}</div></div>\n        <div class="card stat"><div class="k">เครดิตคงเหลือรวม</div><div class="v">${fmt(d.total_credit)}</div></div>\n        <div class="card stat"><div class="k">เติมวันนี้</div><div class="v">${fmt(d.today_topup)}</div></div>\n        <div class="card stat"><div class="k">ถอนสำเร็จวันนี้</div><div class="v">${fmt(d.today_withdraw)}</div></div>\n        <div class="card stat"><div class="k">ถอนรอดำเนินการ</div><div class="v">${fmt(d.pending_count)} <span class="muted" style="font-size:14px">(${fmt(d.pending_amount)})</span></div></div>\n      </div>\n      <h3>รอบที่กำลังเล่น</h3>\n      ${table(["กลุ่ม", "รอบ", "สถานะ", "ผล", { t: "ยอดเดิมพันรวม", num: true }],\n        d.active_rounds.map((r) => ({ cells: [esc(r.group || "-"), `#${r.round_number}`, pill(ROUND_TH[r.status], r.status === "open" ? "ok" : "warn"), esc(r.result || "-"), fmt(r.bet_total)] })),\n        { empty: "ไม่มีรอบที่เปิดอยู่" })}\n      <div class="spacer"></div>\n      <h3>รายการถอนรอดำเนินการ</h3>\n      ${table(["#", "เวลา", "สมาชิก", { t: "จำนวน", num: true }],\n        d.pending.map((w) => ({ cells: [w.id, dt(w.created_at), esc(nameOf(w.members)), fmt(w.amount)] })),\n        { empty: "ไม่มีรายการค้าง" })}\n      ${d.pending_count ? `<p><a href="#/withdrawals">ไปหน้ารายการถอน →</a></p>` : ""}`;\n  };\n  await render();\n  timers.push(setInterval(guard(render), 20000));\n}\n\n// ----- สมาชิก -----\nasync function pageMembers(view) {\n  view.innerHTML = `\n    <div class="row between" style="margin-bottom:12px">\n      <input id="q" placeholder="ค้นหา ID / ชื่อ / เลขบัญชี" style="max-width:320px">\n      <button class="btn primary" id="addMember">+ ลงทะเบียนสมาชิก</button>\n    </div>\n    <div id="list"></div>`;\n  const load = guard(async () => {\n    const q = $("#q").value.trim();\n    const rows = await api(`/members?q=${encodeURIComponent(q)}`);\n    $("#list").innerHTML = table(\n      ["ID", "ชื่อไลน์", "ชื่อจริง", "ธนาคาร / เลขบัญชี", { t: "เครดิต", num: true }, "สถานะ"],\n      rows.map((m) => ({\n        attrs: `data-id="${m.id}"`,\n        cells: [\n          `<b>${esc(m.member_no)}</b>`,\n          esc(m.line_display_name || "—") + (m.line_user_id ? "" : ` ${pill("ยังไม่ผูกไลน์", "warn")}`),\n          esc(m.real_name || "-"),\n          `${esc(m.bank_name || "-")}<br><span class="muted">${esc(m.bank_account || "-")}</span>`,\n          fmt(m.credit),\n          [m.is_admin ? pill("แอดมิน", "warn") : "", m.status === "suspended" ? pill("ระงับ", "bad") : ""].join(" "),\n        ],\n      })),\n      { clickable: true, empty: "ไม่พบสมาชิก" }\n    );\n    $("#list").onclick = (e) => {\n      const tr = e.target.closest("tr[data-id]");\n      if (tr) openMember(rows.find((r) => r.id === tr.dataset.id), load);\n    };\n  });\n  let t;\n  $("#q").addEventListener("input", () => { clearTimeout(t); t = setTimeout(load, 250); });\n  $("#addMember").onclick = () => addMemberModal(load);\n  await load();\n}\n\nfunction addMemberModal(done) {\n  const { el, close } = modal(`\n    <h3>ลงทะเบียนสมาชิก</h3>\n    <form id="f">\n      <label>ชื่อจริง นามสกุล<input name="real_name" required></label>\n      <div class="form-grid">\n        <label>ธนาคาร<input name="bank_name" required></label>\n        <label>เลขบัญชี<input name="bank_account" inputmode="numeric" required></label>\n      </div>\n      <label>ชื่อไลน์ (ไม่บังคับ — ถ้าผูกไลน์แล้วจะอัปเดตเอง)<input name="line_display_name"></label>\n      <p class="hint">หลังสร้าง ให้กดสร้าง "รหัสผูกไลน์" ในหน้าสมาชิก แล้วให้ลูกค้าพิมพ์ <b>ผูก 123456</b> ในแชท OA</p>\n      <div class="actions"><button type="button" class="btn" id="cancel">ยกเลิก</button><button class="btn primary">บันทึก</button></div>\n    </form>`);\n  $("#cancel", el).onclick = close;\n  $("#f", el).onsubmit = guard(async (e) => {\n    e.preventDefault();\n    const body = Object.fromEntries(new FormData(e.target));\n    const m = await api("/members", { method: "POST", body });\n    toast(`สร้างสมาชิก ID ${m.member_no} แล้ว`);\n    close();\n    done();\n  });\n}\n\nfunction openMember(m, done) {\n  let tab = "info";\n  const { el, close } = modal(`<div id="mbody"></div>`, { wide: true });\n  const body = $("#mbody", el);\n\n  const draw = guard(async () => {\n    const tabs = [["info", "ข้อมูล"], ["credit", "เติม/หักเครดิต"], ["topups", "ประวัติเติม"], ["wd", "ประวัติถอน"], ["all", "ธุรกรรมทั้งหมด"]];\n    const head = `\n      <div class="row between"><h3>ID ${esc(m.member_no)} — ${esc(nameOf(m))}</h3><button class="btn small" id="x">ปิด</button></div>\n      <p class="muted">เครดิตคงเหลือ <b style="color:var(--ink);font-size:18px">${fmt(m.credit)}</b></p>\n      <div class="tabs">${tabs.map(([k, t]) => `<button data-tab="${k}" class="${k === tab ? "on" : ""}">${t}</button>`).join("")}</div>\n      <div id="tabbody"></div>`;\n    body.innerHTML = head;\n    $("#x", body).onclick = close;\n    body.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => { tab = b.dataset.tab; draw(); }));\n    const tb = $("#tabbody", body);\n\n    if (tab === "info") {\n      tb.innerHTML = `\n        <form id="f">\n          <div class="form-grid">\n            <label>ชื่อจริง<input name="real_name" value="${esc(m.real_name)}"></label>\n            <label>ธนาคาร<input name="bank_name" value="${esc(m.bank_name)}"></label>\n            <label>เลขบัญชี<input name="bank_account" inputmode="numeric" value="${esc(m.bank_account)}"></label>\n            <label>ชื่อไลน์<input name="line_display_name" value="${esc(m.line_display_name)}"></label>\n          </div>\n          <div class="row" style="margin-bottom:12px">\n            <label class="check"><input type="checkbox" name="is_admin" ${m.is_admin ? "checked" : ""}> เป็นแอดมินในไลน์ (สั่ง O X ผล Y เติม/หักเครดิตได้)</label>\n            <label class="check"><input type="checkbox" name="suspended" ${m.status === "suspended" ? "checked" : ""}> ระงับบัญชี</label>\n          </div>\n          <div class="row"><button class="btn primary">บันทึก</button>\n            <button type="button" class="btn" id="code">สร้างรหัสผูกไลน์</button>\n            <span id="codeOut"></span></div>\n          <p class="hint">${m.line_user_id ? "ผูกไลน์แล้ว (สร้างรหัสใหม่ได้ถ้าสมาชิกเปลี่ยนบัญชีไลน์)" : "ยังไม่ได้ผูกไลน์"}</p>\n        </form>`;\n      $("#f", tb).onsubmit = guard(async (e) => {\n        e.preventDefault();\n        const f = new FormData(e.target);\n        const patch = {\n          real_name: f.get("real_name"), bank_name: f.get("bank_name"), bank_account: f.get("bank_account"),\n          line_display_name: f.get("line_display_name"), is_admin: f.get("is_admin") === "on",\n          status: f.get("suspended") === "on" ? "suspended" : "active",\n        };\n        Object.assign(m, await api(`/members/${m.id}`, { method: "PATCH", body: patch }));\n        toast("บันทึกแล้ว");\n        done();\n        draw();\n      });\n      $("#code", tb).onclick = guard(async () => {\n        const r = await api(`/members/${m.id}/link-code`, { method: "POST" });\n        $("#codeOut", tb).innerHTML = `ให้ลูกค้าพิมพ์ใน OA: <span class="copy">ผูก ${esc(r.code)}</span> (หมดอายุ ${dt(r.expires)})`;\n      });\n    }\n\n    if (tab === "credit") {\n      tb.innerHTML = `\n        <form id="f">\n          <div class="form-grid">\n            <label>การทำรายการ<select name="op"><option value="add">เติมเครดิต</option><option value="sub">หักเครดิต</option></select></label>\n            <label>จำนวน<input name="amount" type="number" min="0.01" step="0.01" required></label>\n          </div>\n          <label>หมายเหตุ (ไม่บังคับ)<input name="note" maxlength="200"></label>\n          <label class="check"><input type="checkbox" name="notify" checked> แจ้งในกลุ่มไลน์ที่สมาชิกใช้ล่าสุด</label>\n          <button class="btn primary">ยืนยัน</button>\n        </form>`;\n      $("#f", tb).onsubmit = guard(async (e) => {\n        e.preventDefault();\n        const f = new FormData(e.target);\n        if (!confirmBox(`ยืนยัน${f.get("op") === "add" ? "เติม" : "หัก"}เครดิต ${f.get("amount")} ให้ ${nameOf(m)} ?`)) return;\n        const r = await api(`/members/${m.id}/credit`, {\n          method: "POST",\n          body: { op: f.get("op"), amount: Number(f.get("amount")), note: f.get("note"), notify: f.get("notify") === "on" },\n        });\n        m.credit = r.credit;\n        toast(`สำเร็จ เครดิตคงเหลือ ${fmt(r.credit)}` + (f.get("notify") === "on" && !r.notified ? " (ยังไม่ได้แจ้งในไลน์: ไม่มีกลุ่มล่าสุด)" : ""));\n        done();\n        draw();\n      });\n    }\n\n    if (["topups", "wd", "all"].includes(tab)) {\n      tb.innerHTML = `<div class="empty">กำลังโหลด…</div>`;\n      const h = await api(`/members/${m.id}/history`);\n      if (tab === "topups") {\n        const rows = h.transactions.filter((t) => ["topup", "slip_topup", "deduct"].includes(t.type));\n        tb.innerHTML = table(["เวลา", "รายการ", { t: "จำนวน", num: true }, { t: "คงเหลือ", num: true }, "โดย", "หมายเหตุ"],\n          rows.map((t) => ({ cells: [dt(t.created_at), TX_TH[t.type], money(t.amount, true), fmt(t.balance_after), esc(t.created_by || "-"), esc(t.note || "")] })), { empty: "ยังไม่มีประวัติเติม" });\n      } else if (tab === "wd") {\n        tb.innerHTML = table(["#", "เวลา", { t: "จำนวน", num: true }, "สถานะ", "ดำเนินการเมื่อ", "โดย"],\n          h.withdrawals.map((w) => ({ cells: [w.id, dt(w.created_at), fmt(w.amount), wdPill(w.status), dt(w.resolved_at), esc(w.resolved_by || "-")] })), { empty: "ยังไม่มีประวัติถอน" });\n      } else {\n        tb.innerHTML = table(["เวลา", "รายการ", { t: "จำนวน", num: true }, { t: "คงเหลือ", num: true }, "หมายเหตุ"],\n          h.transactions.map((t) => ({ cells: [dt(t.created_at), TX_TH[t.type] || t.type, money(t.amount, true), fmt(t.balance_after), esc(t.note || "")] })), { empty: "ไม่มีธุรกรรม" });\n      }\n    }\n  });\n  draw();\n}\n\n// ----- ถอน -----\nconst wdPill = (s) => (s === "pending" ? pill("รอดำเนินการ", "warn") : s === "done" ? pill("ยืนยันแล้ว", "ok") : pill("ยกเลิก", "bad"));\n\nasync function pageWithdrawals(view) {\n  let status = "pending";\n  view.innerHTML = `<div class="tabs" id="tabs"></div><div id="list"></div>`;\n  const load = guard(async () => {\n    $("#tabs").innerHTML = [["pending", "รอดำเนินการ"], ["done", "ยืนยันแล้ว"], ["cancelled", "ยกเลิก"], ["all", "ทั้งหมด"]]\n      .map(([k, t]) => `<button data-s="${k}" class="${k === status ? "on" : ""}">${t}</button>`).join("");\n    $("#tabs").querySelectorAll("button").forEach((b) => (b.onclick = () => { status = b.dataset.s; load(); }));\n    const rows = await api(`/withdrawals?status=${status}`);\n    $("#list").innerHTML = table(\n      ["#", "เวลา", "สมาชิก", "ชื่อจริง", "ธนาคาร", "เลขบัญชี", { t: "จำนวน", num: true }, "สถานะ", ""],\n      rows.map((w) => {\n        const s = w.snapshot || {};\n        const m = w.members || {};\n        return { cells: [\n          w.id, dt(w.created_at),\n          `${esc(m.line_display_name || s.line_name || "-")}<br><span class="muted">ID ${esc(m.member_no || s.member_no)}</span>`,\n          esc(s.real_name || m.real_name || "-"), esc(s.bank_name || m.bank_name || "-"),\n          `<span class="copy">${esc(s.bank_account || m.bank_account || "-")}</span>`,\n          `<b>${fmt(w.amount)}</b>`, wdPill(w.status),\n          w.status === "pending"\n            ? `<div class="row"><button class="btn ok small" data-act="confirm" data-id="${w.id}">ยืนยัน</button><button class="btn danger small" data-act="cancel" data-id="${w.id}">ยกเลิก</button></div>`\n            : `<span class="muted">${esc(w.resolved_by || "")}<br>${dt(w.resolved_at)}</span>`,\n        ] };\n      }),\n      { empty: "ไม่มีรายการ" }\n    );\n    $("#list").onclick = guard(async (e) => {\n      const b = e.target.closest("button[data-act]");\n      if (!b) return;\n      const txt = b.dataset.act === "confirm" ? "ยืนยันว่าโอนเงินให้สมาชิกแล้ว?" : "ยกเลิกรายการนี้และคืนเครดิตให้สมาชิก?";\n      if (!confirmBox(txt)) return;\n      b.disabled = true;\n      await api(`/withdrawals/${b.dataset.id}/resolve`, { method: "POST", body: { action: b.dataset.act } });\n      toast(b.dataset.act === "confirm" ? "ยืนยันถอนสำเร็จ" : "ยกเลิกรายการสำเร็จ");\n      load();\n      pollNotifications();\n    });\n  });\n  await load();\n  timers.push(setInterval(load, 15000));\n}\n\n// ----- รอบ -----\nasync function pageRounds(view) {\n  const groups = await api("/groups");\n  view.innerHTML = `<div class="row" style="margin-bottom:12px"><select id="g" style="max-width:260px"><option value="">ทุกกลุ่ม</option>${groups.map((g) => `<option value="${g.id}">${esc(g.name || g.line_group_id)}</option>`).join("")}</select></div><div id="list"></div>`;\n  const load = guard(async () => {\n    const rows = await api(`/rounds?group_id=${$("#g").value}`);\n    $("#list").innerHTML = table(["กลุ่ม", "รอบ", "สถานะ", "ผล", "อัตราจ่าย (เสือ/มังกร/คู่/เสมอ)", "ขั้นต่ำ–สูงสุด", "เปิดเมื่อ"],\n      rows.map((r) => ({ attrs: `data-id="${r.id}"`, cells: [\n        esc(r.groups?.name || "-"), `#${r.round_number}`, pill(ROUND_TH[r.status], r.status === "open" ? "ok" : r.status === "closed" ? "warn" : ""),\n        r.result ? `${esc(r.result)} <span class="muted">${RESULT_TH[r.result]}</span>` : "-",\n        [r.rates.tiger, r.rates.dragon, r.rates.pair, r.rates.tie].join(" / "),\n        `${fmt(r.min_bet)} – ${Number(r.max_bet) ? fmt(r.max_bet) : "ไม่จำกัด"}`, dt(r.opened_at),\n      ] })), { clickable: true, empty: "ยังไม่มีรอบ" });\n    $("#list").onclick = guard(async (e) => {\n      const tr = e.target.closest("tr[data-id]");\n      if (!tr) return;\n      const d = await api(`/rounds/${tr.dataset.id}`);\n      const total = d.bets.reduce((s, b) => s + Number(b.amount), 0);\n      const { el, close } = modal(`\n        <div class="row between"><h3>รอบ #${d.round.round_number} — ${esc(d.round.groups?.name || "")}</h3><button class="btn small" id="x">ปิด</button></div>\n        <p class="muted">ผล: ${d.round.result ? `<b>${esc(d.round.result)}</b> (${RESULT_TH[d.round.result]})` : "ยังไม่มี"} · ยอดรวม ${fmt(total)}</p>\n        ${table(["สมาชิก", "ประเภท", { t: "ยอดแทง", num: true }, "ผล", { t: "จ่ายคืน", num: true }],\n          d.bets.map((b) => ({ cells: [`${esc(nameOf(b.members))} <span class="muted">${esc(b.members?.member_no)}</span>`, TYPE_TH[b.bet_type], fmt(b.amount),\n            b.status === "won" ? pill("ชนะ", "ok") : b.status === "lost" ? pill("แพ้", "bad") : b.status === "cancelled" ? pill("ยกเลิก") : pill("รอผล", "warn"), fmt(b.payout)] })),\n          { empty: "ไม่มีเดิมพัน" })}`, { wide: true });\n      $("#x", el).onclick = close;\n    });\n  });\n  $("#g").onchange = load;\n  await load();\n}\n\n// ----- กลุ่ม -----\nasync function pageGroups(view) {\n  const load = guard(async () => {\n    const rows = await api("/groups");\n    view.innerHTML = `\n      <div class="row between" style="margin-bottom:12px"><p class="muted" style="margin:0">เชิญบอทเข้ากลุ่มแล้วกลุ่มจะขึ้นที่นี่ (ยังไม่เปิดใช้งาน) กดแก้ไขเพื่อตั้งชื่อและเปิดใช้งาน</p><button class="btn primary" id="add">+ เพิ่มกลุ่มด้วย Group ID</button></div>\n      ${table(["ชื่อ", "ประเภท", "สถานะ", "ตั้งค่าเฉพาะกลุ่ม", "LINE Group ID", ""],\n        rows.map((g) => ({ cells: [\n          esc(g.name || "(ยังไม่ตั้งชื่อ)"), g.kind === "admin" ? pill("กลุ่มแอดมิน", "warn") : pill("กลุ่มเดิมพัน"),\n          g.active ? pill("เปิดใช้งาน", "ok") : pill("ยังไม่เปิด", "bad"),\n          Object.keys(g.overrides || {}).length ? esc(JSON.stringify(g.overrides)) : \'<span class="muted">ใช้ค่ากลาง</span>\',\n          `<span class="copy" style="font-size:11px">${esc(g.line_group_id)}</span>`,\n          `<button class="btn small" data-id="${g.id}">แก้ไข</button>`,\n        ] })), { empty: "ยังไม่มีกลุ่ม" })}`;\n    $("#add").onclick = () => groupModal(null, load);\n    view.querySelectorAll("button[data-id]").forEach((b) => (b.onclick = () => groupModal(rows.find((g) => g.id === b.dataset.id), load)));\n  });\n  await load();\n}\n\nfunction groupModal(g, done) {\n  const o = g?.overrides || {};\n  const r = o.rates || {};\n  const { el, close } = modal(`\n    <h3>${g ? "แก้ไขกลุ่ม" : "เพิ่มกลุ่ม"}</h3>\n    <form id="f">\n      ${g ? "" : `<label>LINE Group ID (ขึ้นต้นด้วย C)<input name="line_group_id" required placeholder="Cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"></label>`}\n      <div class="form-grid">\n        <label>ชื่อกลุ่ม<input name="name" value="${esc(g?.name || "")}"></label>\n        <label>ประเภท<select name="kind"><option value="game" ${g?.kind !== "admin" ? "selected" : ""}>กลุ่มเดิมพัน</option><option value="admin" ${g?.kind === "admin" ? "selected" : ""}>กลุ่มแอดมิน (แจ้งเตือนถอน, มีได้ 1 กลุ่ม)</option></select></label>\n      </div>\n      <label class="check"><input type="checkbox" name="active" ${!g || g.active ? "checked" : ""}> เปิดใช้งาน</label>\n      <h3 style="margin-top:14px">ตั้งค่าเฉพาะกลุ่มนี้ (เว้นว่าง = ใช้ค่ากลาง)</h3>\n      <div class="form-grid">\n        <label>เสือ<input name="r_tiger" type="number" step="any" min="0" value="${r.tiger ?? ""}"></label>\n        <label>มังกร<input name="r_dragon" type="number" step="any" min="0" value="${r.dragon ?? ""}"></label>\n        <label>คู่<input name="r_pair" type="number" step="any" min="0" value="${r.pair ?? ""}"></label>\n        <label>เสมอ<input name="r_tie" type="number" step="any" min="0" value="${r.tie ?? ""}"></label>\n        <label>เดิมพันขั้นต่ำ<input name="min_bet" type="number" step="any" min="0" value="${o.min_bet ?? ""}"></label>\n        <label>เดิมพันสูงสุด (0 = ไม่จำกัด)<input name="max_bet" type="number" step="any" min="0" value="${o.max_bet ?? ""}"></label>\n      </div>\n      <p class="hint">การเปลี่ยนอัตราจ่ายมีผลกับรอบที่เปิดใหม่ รอบที่เปิดอยู่แล้วใช้อัตราเดิมที่ล็อกไว้</p>\n      <div class="actions"><button type="button" class="btn" id="cancel">ยกเลิก</button><button class="btn primary">บันทึก</button></div>\n    </form>`);\n  $("#cancel", el).onclick = close;\n  $("#f", el).onsubmit = guard(async (e) => {\n    e.preventDefault();\n    const f = new FormData(e.target);\n    const overrides = {\n      rates: { tiger: f.get("r_tiger"), dragon: f.get("r_dragon"), pair: f.get("r_pair"), tie: f.get("r_tie") },\n      min_bet: f.get("min_bet"), max_bet: f.get("max_bet"),\n    };\n    const body = { name: f.get("name"), kind: f.get("kind"), active: f.get("active") === "on", overrides };\n    if (g) await api(`/groups/${g.id}`, { method: "PATCH", body });\n    else await api("/groups", { method: "POST", body: { ...body, line_group_id: f.get("line_group_id") } });\n    toast("บันทึกแล้ว");\n    close();\n    done();\n  });\n}\n\n// ----- ธุรกรรม -----\nasync function pageTransactions(view) {\n  view.innerHTML = `\n    <div class="row" style="margin-bottom:12px">\n      <select id="type" style="max-width:200px"><option value="">ทุกประเภท</option>${Object.entries(TX_TH).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>\n      <input id="mno" placeholder="ID สมาชิก เช่น 001" style="max-width:200px" inputmode="numeric">\n      <button class="btn" id="go">ค้นหา</button>\n    </div><div id="list"></div><div class="spacer"></div><button class="btn hidden" id="more">โหลดเพิ่ม</button>`;\n  let rows = [];\n  const draw = () => {\n    $("#list").innerHTML = table(["#", "เวลา", "สมาชิก", "รายการ", { t: "จำนวน", num: true }, { t: "คงเหลือ", num: true }, "โดย", "หมายเหตุ"],\n      rows.map((t) => ({ cells: [t.id, dt(t.created_at), `${esc(nameOf(t.members))} <span class="muted">${esc(t.members?.member_no)}</span>`, TX_TH[t.type] || t.type, money(t.amount, true), fmt(t.balance_after), esc(t.created_by || "-"), esc(t.note || "")] })),\n      { empty: "ไม่มีธุรกรรม" });\n  };\n  const fetchPage = async (reset) => {\n    const before = reset || !rows.length ? "" : `&before=${rows[rows.length - 1].id}`;\n    const got = await api(`/transactions?type=${$("#type").value}&member_no=${encodeURIComponent($("#mno").value.trim())}${before}`);\n    rows = reset ? got : rows.concat(got);\n    draw();\n    $("#more").classList.toggle("hidden", got.length < 100);\n  };\n  $("#go").onclick = guard(() => fetchPage(true));\n  $("#type").onchange = guard(() => fetchPage(true));\n  $("#more").onclick = guard(() => fetchPage(false));\n  await guard(() => fetchPage(true))();\n}\n\n// ----- ตั้งค่า -----\nasync function pageSettings(view) {\n  const s = await api("/settings");\n  const keyTitle = {\n    not_member: "ยังไม่เป็นสมาชิก", suspended: "บัญชีถูกระงับ", round_open: "เปิดรอบ", round_close: "ปิดรอบ", round_exists: "มีรอบค้างอยู่",\n    no_open_round: "ยังไม่เปิดรับเดิมพัน", bet_ok: "รับเดิมพันสำเร็จ", bet_below_min: "ต่ำกว่าขั้นต่ำ", bet_over_max: "เกินสูงสุดต่อการแทง",\n    bet_opposite: "แทงเสือ+มังกรพร้อมกัน", no_credit: "เครดิตไม่พอ", cancel_ok: "ยกเลิกเดิมพันสำเร็จ", cancel_none: "ไม่มีเดิมพันให้ยกเลิก",\n    cancel_closed: "ยกเลิกไม่ได้ (ปิดรอบแล้ว)", credit_added: "เติมเครดิต", credit_deducted: "หักเครดิต", withdraw_started: "กำลังดำเนินการถอน",\n    withdraw_busy: "ถอนซ้ำขณะมีรายการค้าง", withdraw_below_min: "ถอนต่ำกว่าขั้นต่ำ", profile: "ดูข้อมูลตัวเอง (ช)", register_help: "วิธีสมัคร",\n    register_ok: "สมัครสำเร็จ", register_exists: "สมัครแล้ว", register_bad: "รูปแบบสมัครไม่ถูกต้อง", link_ok: "ผูกไลน์สำเร็จ",\n    link_bad: "รหัสผูกไม่ถูกต้อง", link_in_use: "ไลน์นี้ผูกกับคนอื่นแล้ว", follow: "ข้อความต้อนรับ (เพิ่มเพื่อน)",\n  };\n  view.innerHTML = `\n    <form id="f" class="grid">\n      <div class="card">\n        <h3>อัตราจ่ายกลาง (กำไรเท่าตัว ไม่รวมทุน)</h3>\n        <div class="form-grid">\n          ${["tiger", "dragon", "pair", "tie"].map((k) => `<label>${TYPE_TH[k]}<input name="rate_${k}" type="number" step="any" min="0" value="${s.rates[k]}" required></label>`).join("")}\n        </div>\n        <p class="hint">เช่น เสือ 1 = แทง 100 ชนะได้กำไร 100 (ได้คืนรวม 200) · อัตราจะถูกล็อกไว้กับรอบตอนพิมพ์ O เปิดรอบ</p>\n      </div>\n      <div class="card">\n        <h3>ขั้นต่ำ / สูงสุด</h3>\n        <div class="form-grid">\n          <label>เดิมพันขั้นต่ำต่อครั้ง<input name="min_bet" type="number" step="any" min="0" value="${s.limits.min_bet}" required></label>\n          <label>เดิมพันสูงสุดต่อประเภทต่อรอบ (0 = ไม่จำกัด)<input name="max_bet" type="number" step="any" min="0" value="${s.limits.max_bet}" required></label>\n          <label>ถอนขั้นต่ำ<input name="min_withdraw" type="number" step="any" min="0.01" value="${s.limits.min_withdraw}" required></label>\n        </div>\n        <p class="hint">ต่ำกว่าขั้นต่ำ = ไม่รับเดิมพัน · สูงสุด 500: แทง ส/500 แล้ว ส/50 ซ้ำไม่ได้ (นับยอดรวมของแต่ละประเภทในรอบ)</p>\n      </div>\n      <div class="card">\n        <h3>ข้อความตอบของบอท</h3>\n        <p class="hint" style="margin-bottom:12px">ใช้ {ตัวแปร} แทนค่าจริง เว้นให้เหมือนค่าเริ่มต้นถ้าไม่ต้องการแก้ (ต่อไปจะเพิ่มรูปแบบ Flex ได้)</p>\n        ${Object.keys(s.message_defaults).map((k) => `\n          <label>${esc(keyTitle[k] || k)} <span class="muted">${esc(s.message_hints[k] || "")}</span>\n            <textarea name="msg_${k}">${esc(s.messages[k])}</textarea></label>\n          <button type="button" class="btn small" data-reset="${k}" style="margin:-4px 0 10px">คืนค่าเริ่มต้น</button>`).join("")}\n      </div>\n      <div class="card">\n        <h3>เติมเครดิตอัตโนมัติ (Slip2Go)</h3>\n        <p class="muted" style="margin:0">เตรียมโครงฐานข้อมูลไว้แล้ว <b>ยังปิดอยู่และยังไม่เชื่อม</b> — ตอนพร้อมค่อยเปิดใช้</p>\n      </div>\n      <div><button class="btn primary">บันทึกการตั้งค่า</button></div>\n    </form>`;\n  view.querySelectorAll("button[data-reset]").forEach((b) => (b.onclick = () => { $(`[name=msg_${b.dataset.reset}]`).value = s.message_defaults[b.dataset.reset]; }));\n  $("#f").onsubmit = guard(async (e) => {\n    e.preventDefault();\n    const f = new FormData(e.target);\n    const messages = {};\n    for (const k of Object.keys(s.message_defaults)) messages[k] = f.get(`msg_${k}`);\n    await api("/settings", { method: "PUT", body: {\n      rates: Object.fromEntries(["tiger", "dragon", "pair", "tie"].map((k) => [k, Number(f.get(`rate_${k}`))])),\n      limits: { min_bet: Number(f.get("min_bet")), max_bet: Number(f.get("max_bet")), min_withdraw: Number(f.get("min_withdraw")) },\n      messages,\n    } });\n    toast("บันทึกการตั้งค่าแล้ว (ข้อความบอทมีผลภายใน ~10 วินาที)");\n  });\n}\n\n// ---------- notifications ----------\nlet seenNotif = new Set();\nlet firstPoll = true;\nconst guardQuiet = async (fn) => { try { await fn(); } catch { /* ignore */ } };\n\nasync function pollNotifications() {\n  await guardQuiet(async () => {\n    const d = await api("/notifications");\n    const unread = d.items.filter((n) => !n.is_read);\n    $("#bellCount").textContent = d.unread;\n    $("#bellCount").classList.toggle("hidden", !d.unread);\n    if (!firstPoll) for (const n of unread) if (!seenNotif.has(n.id)) toast(`🔔 ${n.title}${n.body ? " — " + n.body : ""}`);\n    unread.forEach((n) => seenNotif.add(n.id));\n    firstPoll = false;\n    const w = d.items.filter((n) => n.kind === "withdraw" && !n.is_read).length;\n    const link = $(\'#nav a[data-p="withdrawals"]\');\n    if (link) link.querySelector(".badge")?.remove();\n    if (link && w) link.insertAdjacentHTML("beforeend", `<span class="badge">${w}</span>`);\n    window._notifItems = d.items;\n  });\n}\n\nfunction showNotifPanel() {\n  const p = $("#notifPanel");\n  if (!p.classList.contains("hidden")) return p.classList.add("hidden");\n  const items = window._notifItems || [];\n  p.innerHTML = `<div class="head">แจ้งเตือน<button class="btn small" id="readAll">อ่านทั้งหมด</button></div>` +\n    (items.length ? items.map((n) => `<div class="item ${n.is_read ? "" : "unread"}" data-id="${n.id}" data-kind="${n.kind}"><b>${esc(n.title)}</b><div class="muted">${esc(n.body || "")} · ${dt(n.created_at)}</div></div>`).join("") : `<div class="empty">ไม่มีแจ้งเตือน</div>`);\n  p.classList.remove("hidden");\n  $("#readAll", p).onclick = guard(async () => { await api("/notifications/read", { method: "POST", body: {} }); p.classList.add("hidden"); pollNotifications(); });\n  p.querySelectorAll(".item").forEach((el) => (el.onclick = guard(async () => {\n    await api("/notifications/read", { method: "POST", body: { ids: [Number(el.dataset.id)] } });\n    p.classList.add("hidden");\n    location.hash = el.dataset.kind === "withdraw" ? "#/withdrawals" : el.dataset.kind === "group" ? "#/groups" : "#/dashboard";\n    pollNotifications();\n  })));\n}\n\n// ---------- router ----------\nconst ROUTES = { dashboard: pageDashboard, members: pageMembers, withdrawals: pageWithdrawals, rounds: pageRounds, groups: pageGroups, transactions: pageTransactions, settings: pageSettings };\n\nasync function route() {\n  if (!auth.access) return;\n  stopTimers();\n  const id = (location.hash.replace(/^#\\//, "") || "dashboard").split("?")[0];\n  const page = PAGES.find((p) => p.id === id) || PAGES[0];\n  $("#title").textContent = page.t;\n  document.title = `${page.t} · เสือมังกร`;\n  document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("on", a.dataset.p === page.id));\n  $("#notifPanel").classList.add("hidden");\n  const view = $("#view");\n  view.innerHTML = `<div class="empty">กำลังโหลด…</div>`;\n  try {\n    await ROUTES[page.id](view);\n  } catch (e) {\n    view.innerHTML = `<div class="card"><p class="error">${esc(e.message)}</p></div>`;\n  }\n}\n\nfunction enterApp() {\n  $("#login").classList.add("hidden");\n  $("#app").classList.remove("hidden");\n  $("#who").textContent = auth.email || "";\n  $("#nav").innerHTML = PAGES.map((p) => `<a href="#/${p.id}" data-p="${p.id}"><span>${p.icon}</span>${p.t}</a>`).join("");\n  firstPoll = true;\n  seenNotif = new Set();\n  pollNotifications();\n  window._notifTimer && clearInterval(window._notifTimer);\n  window._notifTimer = setInterval(pollNotifications, 15000);\n  route();\n}\n\n$("#loginForm").onsubmit = async (e) => {\n  e.preventDefault();\n  $("#loginError").textContent = "";\n  const f = new FormData(e.target);\n  try {\n    const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: f.get("email"), password: f.get("password") }) });\n    const d = await res.json();\n    if (!res.ok) throw new Error(d.error || "เข้าสู่ระบบไม่สำเร็จ");\n    saveAuth({ access: d.access_token, refresh: d.refresh_token, email: d.email });\n    e.target.reset();\n    enterApp();\n  } catch (err) {\n    $("#loginError").textContent = err.message;\n  }\n};\n$("#logout").onclick = logout;\n$("#bell").onclick = showNotifPanel;\nwindow.addEventListener("hashchange", route);\n\nif (auth.access) enterApp();\nelse $("#login").classList.remove("hidden");\n' } };
+
+// src/index.flat.js
+var index_flat_default = {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname === "/webhook" && request.method === "POST") return handleWebhook(request, env, ctx);
+    if (url.pathname.startsWith("/api/")) return handleApi(request, env, ctx);
+    if (url.pathname === "/health") return new Response("ok");
+    const page = (request.method === "GET" || request.method === "HEAD") && WEB[url.pathname];
+    if (page) {
+      return new Response(request.method === "HEAD" ? null : page.body, {
+        headers: { "content-type": page.type, "cache-control": "no-cache", "x-robots-tag": "noindex, nofollow" }
+      });
+    }
+    return new Response("Not found", { status: 404 });
+  }
+};
+export {
+  index_flat_default as default
+};

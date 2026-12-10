@@ -1,14 +1,6 @@
 {
-  "name": "dragon-tiger",
+  "name": "tiger-dragon-line-bots",
   "version": "1.0.0",
   "private": true,
-  "type": "module",
-  "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "test": "node --test test/*.test.js"
-  },
-  "devDependencies": {
-    "wrangler": "^4.0.0"
-  }
+  "type": "module"
 }

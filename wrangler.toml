@@ -1,16 +1,11 @@
-name = "dragon-tiger"
-main = "src/index.js"
+name = "tiger-dragon-line-bots"   # ต้องตรงกับชื่อ Worker ที่สร้างไว้ใน Cloudflare
+main = "worker.js"
 compatibility_date = "2025-06-01"
 
-# หน้าเว็บแอดมินอยู่ในโฟลเดอร์ public/
-[assets]
-directory = "./public"
-binding = "ASSETS"
-
-# ค่าที่ไม่ลับ (ใส่ตรงนี้ได้)  ← แก้เป็นของโปรเจกต์ Supabase ของคุณ
+# ค่าที่ไม่ลับ (ใส่ตรงนี้ได้ — publishable key ออกแบบให้เปิดเผยได้)
 [vars]
-SUPABASE_URL = "https://YOUR-PROJECT-REF.supabase.co"
-SUPABASE_ANON_KEY = "YOUR-SUPABASE-ANON-KEY"
+SUPABASE_URL = "https://knndigmcmuryorthrdgd.supabase.co"
+SUPABASE_ANON_KEY = "sb_publishable_Z5pg45d4ZAysbthZkc3gcA_OrKUHbBO"
 
 # ค่าลับ ห้ามใส่ในไฟล์นี้/GitHub ตั้งในหน้า Cloudflare (Settings > Variables and Secrets)
 # หรือสั่ง: npx wrangler secret put <ชื่อ>
