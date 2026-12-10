@@ -152,9 +152,10 @@ var DbError = class extends Error {
     this.body = body;
   }
 };
+var cleanEnv = (v) => String(v ?? "").trim().replace(/^["'`]+|["'`]+$/g, "").trim();
 function createDb(env) {
-  const base = env.SUPABASE_URL.replace(/\/$/, "");
-  const key = env.SUPABASE_SERVICE_ROLE_KEY;
+  const base = cleanEnv(env.SUPABASE_URL).replace(/\/$/, "");
+  const key = cleanEnv(env.SUPABASE_SERVICE_ROLE_KEY);
   async function request(method, path, body, prefer) {
     const res = await fetch(`${base}${path}`, {
       method,
@@ -738,9 +739,9 @@ async function registerGroup(db, lineGroupId) {
 var json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 var fail = (status, error) => json({ error }, status);
 async function authToken(env, path, body) {
-  const res = await fetch(`${env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/${path}`, {
+  const res = await fetch(`${cleanEnv(env.SUPABASE_URL).replace(/\/$/, "")}/auth/v1/${path}`, {
     method: "POST",
-    headers: { apikey: env.SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+    headers: { apikey: cleanEnv(env.SUPABASE_ANON_KEY), "Content-Type": "application/json" },
     body: JSON.stringify(body)
   });
   return { ok: res.ok, data: await res.json().catch(() => ({})) };
@@ -748,8 +749,8 @@ async function authToken(env, path, body) {
 async function verifyAdmin(env, db, request) {
   const token = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
   if (!token) return null;
-  const res = await fetch(`${env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/user`, {
-    headers: { apikey: env.SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` }
+  const res = await fetch(`${cleanEnv(env.SUPABASE_URL).replace(/\/$/, "")}/auth/v1/user`, {
+    headers: { apikey: cleanEnv(env.SUPABASE_ANON_KEY), Authorization: `Bearer ${token}` }
   });
   if (!res.ok) return null;
   const user = await res.json();
@@ -790,6 +791,37 @@ async function handleApi(request, env, ctx) {
       const r = await authToken(env, "token?grant_type=refresh_token", { refresh_token });
       if (!r.ok) return fail(401, "หมดเวลา กรุณาล็อกอินใหม่");
       return json({ access_token: r.data.access_token, refresh_token: r.data.refresh_token });
+    }
+    if (path === "/diag" && method === "GET") {
+      const key = cleanEnv(env.SUPABASE_SERVICE_ROLE_KEY);
+      const kind = key.startsWith("sb_secret_") ? "sb_secret (ถูกต้อง)" : key.startsWith("sb_publishable_") ? "sb_publishable (ผิด: นี่คือคีย์สาธารณะ ต้องใช้ secret)" : key.startsWith("eyJ") ? "JWT (service_role หรือ anon)" : "ไม่รู้จักรูปแบบ";
+      let jwtRole = null;
+      if (key.startsWith("eyJ")) {
+        try {
+          jwtRole = JSON.parse(atob(key.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).role;
+        } catch {
+          jwtRole = "อ่านไม่ได้";
+        }
+      }
+      const base = cleanEnv(env.SUPABASE_URL).replace(/\/$/, "");
+      let rest = null;
+      try {
+        const r = await fetch(`${base}/rest/v1/admin_users?select=user_id&limit=1`, {
+          headers: { apikey: key, ...key.startsWith("eyJ") ? { Authorization: `Bearer ${key}` } : {} }
+        });
+        rest = { status: r.status, body: (await r.text()).slice(0, 160) };
+      } catch (e) {
+        rest = { error: String(e.message || e) };
+      }
+      return json({
+        supabase_url: base,
+        key_kind: kind,
+        key_length: key.length,
+        jwt_role: jwtRole,
+        raw_had_whitespace_or_quotes: String(env.SUPABASE_SERVICE_ROLE_KEY ?? "") !== key,
+        supabase_rest_check: rest,
+        anon_key_kind: cleanEnv(env.SUPABASE_ANON_KEY).slice(0, 15) + "…"
+      });
     }
     if (path === "/slip2go/webhook" && method === "POST") {
       return fail(503, "slip2go disabled");
