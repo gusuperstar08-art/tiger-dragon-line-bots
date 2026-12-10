@@ -65,7 +65,7 @@ wrangler.toml                       ตั้งค่า Cloudflare
 4. กลับไป SQL Editor รัน (แก้อีเมลเป็นของคุณ) เพื่อให้บัญชีนี้เป็นแอดมินเว็บ:
    ```sql
    insert into admin_users (user_id, email)
-   select id, email from auth.users where email = 'gusuperstar08@.com';
+   select id, email from auth.users where email = 'you@example.com';
    ```
 5. **Project Settings → API** จดไว้ 3 ค่า: `Project URL`, `anon` (หรือ publishable) key, `service_role` (หรือ secret) key
    — `service_role` เป็นความลับสูงสุด ห้ามใส่ใน GitHub

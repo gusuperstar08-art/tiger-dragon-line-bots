@@ -9,8 +9,8 @@ binding = "ASSETS"
 
 # ค่าที่ไม่ลับ (ใส่ตรงนี้ได้)  ← แก้เป็นของโปรเจกต์ Supabase ของคุณ
 [vars]
-SUPABASE_URL = "https://knndigmcmuryorthrdgd.supabase.co"
-SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtubmRpZ21jbXVyeW9ydGhyZGdkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTY4NDAwMjgsImV4cCI6MjExMjQxNjAyOH0.GBhLH5q9sGigCqO7aN2OY4iopx69LC7AKA60Iv4kyng"
+SUPABASE_URL = "https://YOUR-PROJECT-REF.supabase.co"
+SUPABASE_ANON_KEY = "YOUR-SUPABASE-ANON-KEY"
 
 # ค่าลับ ห้ามใส่ในไฟล์นี้/GitHub ตั้งในหน้า Cloudflare (Settings > Variables and Secrets)
 # หรือสั่ง: npx wrangler secret put <ชื่อ>

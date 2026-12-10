@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>เสือมังกร แอดมิน</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="login" class="login hidden">
+    <form id="loginForm" class="card login-card">
+      <h1>🐯 เสือมังกร 🐉</h1>
+      <p class="muted">เข้าสู่ระบบแอดมิน</p>
+      <label>อีเมล<input name="email" type="email" autocomplete="username" required></label>
+      <label>รหัสผ่าน<input name="password" type="password" autocomplete="current-password" required></label>
+      <p id="loginError" class="error"></p>
+      <button class="btn primary" type="submit">เข้าสู่ระบบ</button>
+    </form>
+  </div>
+
+  <div id="app" class="app hidden">
+    <aside class="side">
+      <div class="brand">🐯 เสือมังกร 🐉</div>
+      <nav id="nav"></nav>
+      <div class="side-foot">
+        <span id="who" class="muted"></span>
+        <button id="logout" class="btn small">ออกจากระบบ</button>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="top">
+        <h2 id="title"></h2>
+        <button id="bell" class="btn bell" title="แจ้งเตือน">🔔<span id="bellCount" class="badge hidden">0</span></button>
+      </header>
+      <div id="notifPanel" class="notif hidden"></div>
+      <section id="view"></section>
+    </main>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toasts"></div>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
