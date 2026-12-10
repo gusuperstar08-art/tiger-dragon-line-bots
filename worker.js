@@ -771,6 +771,10 @@ async function handleApi(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/^\/api/, "").replace(/\/$/, "") || "/";
   const method = request.method;
+  const missing = ["SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY"].filter((k) => !env[k]);
+  if (missing.length) {
+    return fail(500, `ยังไม่ได้ตั้งค่า ${missing.join(", ")} ใน Cloudflare (Worker > Settings > Variables and Secrets)`);
+  }
   const db = createDb(env);
   try {
     if (path === "/login" && method === "POST") {
@@ -1017,6 +1021,9 @@ ${r.name} (ID ${r.member_no}) จำนวน ${fmt(r.amount)} 💰
   } catch (e) {
     if (e instanceof HttpError) return fail(e.status, e.message);
     console.error("api error", e?.message || e);
+    if (e?.status === 401 || e?.status === 403) {
+      return fail(500, "คีย์ SUPABASE_SERVICE_ROLE_KEY ไม่ถูกต้องหรือไม่มีสิทธิ์ (ตรวจว่าคัดลอกคีย์ service_role/secret ครบและไม่มีช่องว่าง)");
+    }
     const dup = String(e?.body || "").includes("23505");
     return fail(dup ? 409 : 500, dup ? "ข้อมูลซ้ำในระบบ" : "เกิดข้อผิดพลาดในระบบ");
   }
