@@ -123,6 +123,8 @@ var COMMAND_DEFS = [
   { id: "res_s", cmd: "result", extra: { result: "ส" }, syntax: "plain", role: "admin", label: "ผล: เสือล้วน", desc: "ใส่ผล เสือชนะอย่างเดียว (คู่/เสมอแพ้)", defaults: ["ส"] },
   { id: "res_m", cmd: "result", extra: { result: "ม" }, syntax: "plain", role: "admin", label: "ผล: มังกรล้วน", desc: "ใส่ผล มังกรชนะอย่างเดียว (คู่/เสมอแพ้)", defaults: ["ม"] },
   { id: "revert", cmd: "revert", syntax: "id", role: "admin", label: "ย้อนสรุปผลรอบเก่า", desc: "ย้อนสรุปผลรอบที่สรุปแล้ว เช่น Cc 7 (ดึงเงินคืน คืนทุน แล้วใส่ผลใหม่ + Y)", defaults: ["Cc"] },
+  { id: "board", cmd: "board", syntax: "plain", role: "member", label: "กระดานผลย้อนหลัง", desc: "แสดงผลย้อนหลังเป็นกระดาน 60 ผล (แสดงอัตโนมัติหลังสรุปผลด้วย)", defaults: ["S"] },
+  { id: "clear_round", cmd: "clear_round", syntax: "plain", role: "admin", label: "เริ่มนับรอบใหม่ (Clear Round)", desc: "ล้างเลขรอบ ให้รอบถัดไปเริ่มที่ #1 และเริ่มกระดานใหม่ (ทำได้เมื่อไม่มีรอบค้าง)", defaults: ["Cr"] },
   { id: "clear", cmd: "clear", syntax: "plain", role: "admin", label: "ล้างผล", desc: "ล้างผลที่ใส่ผิด แล้วใส่ใหม่", defaults: ["Cc"] },
   { id: "settle", cmd: "settle", syntax: "plain", role: "admin", label: "สรุปผล จ่ายเงิน", desc: "สรุปรอบและจ่ายเครดิต", defaults: ["Y"] },
   { id: "wd_list", cmd: "wd_list", syntax: "plain", role: "admin_group", label: "รายการถอนรอ", desc: "ดูรายการถอนที่รอดำเนินการ", defaults: ["ถอนรอ"] },
@@ -133,7 +135,7 @@ var FIXED_COMMANDS = [
   { role: "admin", label: "เติมเครดิต", example: "001+500", desc: "เติมเครดิตให้ ID 001 (ใช้ได้ในกลุ่มเดิมพันและกลุ่มแอดมิน)" },
   { role: "admin", label: "หักเครดิต", example: "001-500", desc: "หักเครดิตจาก ID 001 (หักเกินยอดคงเหลือไม่ได้)" }
 ];
-var MEMBER_COMMANDS = /* @__PURE__ */ new Set(["bet", "cancel", "me", "withdraw", "help", "bank"]);
+var MEMBER_COMMANDS = /* @__PURE__ */ new Set(["bet", "cancel", "me", "withdraw", "help", "bank", "board"]);
 var ADMIN_COMMANDS = /* @__PURE__ */ new Set([
   "credit",
   "open",
@@ -142,6 +144,7 @@ var ADMIN_COMMANDS = /* @__PURE__ */ new Set([
   "settle",
   "clear",
   "revert",
+  "clear_round",
   "result",
   "wd_list",
   "wd_confirm",
@@ -352,6 +355,9 @@ var DEFAULT_MESSAGES = {
   reverting_cancel: "กำลังย้อนสรุปผลรอบที่ #{round}\n❌ ไม่สามารถยกเลิกได้",
   reverting_bet: "กำลังย้อนสรุปผลรอบที่ #{round}\n❌ ไม่สามารถเดิมพันได้",
   reverting_withdraw: "กำลังย้อนสรุปผลรอบที่ #{round}\n❌ ยังถอนไม่ได้ กรุณารอสรุปผลใหม่",
+  clear_round_ok: "✅ Clear Round สำเร็จ\nรอบถัดไปเริ่มที่ #1",
+  clear_round_active: "ยังมีรอบที่ #{round} ค้างอยู่ กรุณาสรุปผลก่อน จึงจะ Clear Round ได้",
+  board_empty: "ยังไม่มีผลย้อนหลัง",
   revert_no_round: "ไม่พบรอบที่ #{round}",
   revert_not_settled: "รอบที่ #{round} ยังไม่ได้สรุปผล (ถ้าใส่ผลผิด ใช้คำสั่งล้างผลได้เลย)",
   revert_active: "ตอนนี้มีรอบที่ #{active} ยังไม่สรุป\nกรุณาสรุปรอบนั้นก่อน จึงจะย้อนรอบที่ #{round} ได้"
@@ -389,6 +395,9 @@ var MESSAGE_HINTS = {
   reverting_cancel: "{round}",
   reverting_bet: "{round}",
   reverting_withdraw: "{round}",
+  clear_round_ok: "",
+  clear_round_active: "{round}",
+  board_empty: "",
   revert_no_round: "{round}",
   revert_not_settled: "{round}",
   revert_active: "{round} {active}"
@@ -433,7 +442,8 @@ var FLEX_KEYS = [
   ["bank", "บัญชีสำหรับฝาก (บช)"],
   ["result", "สรุปผลก่อนยืนยัน (ใส่ผล มค/สค/เสมอ/ส/ม)"],
   ["revert", "ย้อนสรุปผล (Cc เลขรอบ)"],
-  ["welcome", "ต้อนรับสมาชิกกลับเข้ากลุ่ม"]
+  ["welcome", "ต้อนรับสมาชิกกลับเข้ากลุ่ม"],
+  ["board", "กระดานผลย้อนหลัง (S / หลัง Y)"]
 ];
 var C = {
   tiger: "#E8590C",
@@ -474,6 +484,7 @@ var STYLE_KEYS = [
   ["withdraw_started", "กำลังดำเนินการถอน"],
   ["withdraw_notice", "แจ้งถอน (กลุ่มแอดมิน)"],
   ["welcome", "ต้อนรับกลับเข้ากลุ่ม"],
+  ["board", "กระดานผลย้อนหลัง (S)"],
   ["round", "เปิด/ปิดรอบ (กรณีไม่มีรูป)"]
 ];
 var STYLE_FIELDS = ["headBg", "headText", "bodyBg", "text", "size", "pos", "neg"];
@@ -625,7 +636,7 @@ function settleCard(r) {
   if (pages.length > MAX_BUBBLES) return null;
   return fits(carousel(pages.map((rows, i) => {
     const { b, st } = shell("settle", { title: `สรุปผลเดิมพันรอบที่ #${r.round_number}`, body: [] });
-    const body = [bt(st, `ผล: ${r.result} (${RESULT_TH[r.result]})${pages.length > 1 ? `  ·  ${i + 1}/${pages.length}` : ""}`, { align: "center", weight: "bold" })];
+    const body = [];
     if (!rows.length) body.push(bt(st, "ไม่มีรายการเดิมพัน", { align: "center", color: C.mute }));
     rows.forEach((m, j) => {
       body.push(rowSep());
@@ -636,9 +647,20 @@ function settleCard(r) {
         bt(st, fmt(m.credit), { flex: 3, align: "end" })
       ));
     });
+    if (pages.length > 1) body.push(rowSep(), bt(st, `หน้า ${i + 1}/${pages.length}`, { size: "xs", align: "center", color: C.mute }));
     b.body.contents = body;
     return b;
   })));
+}
+var PER_MSG = 60;
+var splitMsgs = (arr) => arr.length ? chunk(arr, PER_MSG) : [[]];
+function settleCards(r) {
+  const cards = splitMsgs(r.members).map((m) => settleCard({ ...r, members: m }));
+  return cards.some((c) => !c) ? null : cards;
+}
+function listCards(v) {
+  const cards = splitMsgs(v.members).map((m) => listCard({ ...v, members: m }));
+  return cards.some((c) => !c) ? null : cards;
 }
 function revertCard(r) {
   const pages = r.members.length ? chunk(r.members, ROWS_PER_BUBBLE) : [[]];
@@ -669,11 +691,9 @@ function listCard(v) {
     const body = [];
     rows.forEach((m) => {
       body.push(rowSep());
-      body.push(memberRow(st, bt(st, idName(m), { flex: 4, weight: "bold" }), null, bt(st, m.items.join(" | "), { flex: 6, align: "end" })));
+      body.push(memberRow(st, bt(st, idName(m), { flex: 0, weight: "bold", wrap: false }), null, bt(st, m.items.join(" | "), { flex: 1, align: "end", wrap: false })));
     });
-    if (i === pages.length - 1) {
-      body.push(rowSep(), bt(st, `รวม เสือ=${fmt(v.totals.tiger)} | มังกร=${fmt(v.totals.dragon)} | คู่=${fmt(v.totals.pair)} | เสมอ=${fmt(v.totals.tie)}`, { align: "center", weight: "bold", size: "xs" }));
-    }
+    if (pages.length > 1) body.push(rowSep(), bt(st, `หน้า ${i + 1}/${pages.length}`, { size: "xs", align: "center", color: C.mute }));
     b.body.contents = body;
     return b;
   })));
@@ -771,6 +791,46 @@ function resultCard({ round, result, resultText, img, confirmCmd, clearCmd }) {
     ...hasImg ? { hero: { type: "image", url: img.url, size: "full", aspectRatio: ratio, aspectMode: "cover" } } : {},
     body: { type: "box", layout: "vertical", spacing: "sm", paddingAll: "md", contents: body }
   };
+}
+var BOARD_SIZE = 60;
+var BOARD_ROWS = 6;
+var BOARD_COLORS = { dragon: "#E03131", tiger: "#1C7ED6", tie: "#2F9E44", empty: "#E9ECEF" };
+function dot(result) {
+  const base = { type: "box", layout: "vertical", width: "24px", height: "24px", cornerRadius: "12px", justifyContent: "center", alignItems: "center" };
+  const filler = { type: "filler" };
+  if (!result) return { ...base, backgroundColor: BOARD_COLORS.empty, contents: [filler] };
+  const mark = (text, color, size) => ({ type: "text", text, color, size, weight: "bold", align: "center", wrap: false });
+  switch (result) {
+    case "ม":
+      return { ...base, backgroundColor: BOARD_COLORS.dragon, contents: [filler] };
+    case "ส":
+      return { ...base, backgroundColor: BOARD_COLORS.tiger, contents: [filler] };
+    case "มค":
+      return { ...base, backgroundColor: BOARD_COLORS.dragon, contents: [mark("★★", "#000000", "xxs")] };
+    case "สค":
+      return { ...base, backgroundColor: BOARD_COLORS.tiger, contents: [mark("★★", "#000000", "xxs")] };
+    case "เสมอ":
+      return { ...base, backgroundColor: BOARD_COLORS.tie, contents: [mark("T", "#FFFFFF", "sm")] };
+    default:
+      return { ...base, backgroundColor: BOARD_COLORS.empty, contents: [filler] };
+  }
+}
+function boardCard(results) {
+  const n = results.length;
+  const page = Math.max(1, Math.ceil(n / BOARD_SIZE));
+  const from = (page - 1) * BOARD_SIZE;
+  const shown = results.slice(from, from + BOARD_SIZE);
+  const { b, st } = shell("board", { title: "◆ ผลลัพธ์ย้อนหลัง ◆", body: [] });
+  const cols = BOARD_SIZE / BOARD_ROWS;
+  const rows = [];
+  for (let r = 0; r < BOARD_ROWS; r++) {
+    const cells = [];
+    for (let c = 0; c < cols; c++) cells.push(dot(shown[c * BOARD_ROWS + r]?.result));
+    rows.push({ type: "box", layout: "horizontal", justifyContent: "space-between", margin: r ? "sm" : "none", contents: cells });
+  }
+  const label = shown.length ? `รอบ #${shown[0].round_number} - #${shown[shown.length - 1].round_number}` : "ยังไม่มีผล";
+  b.body.contents = [bt(st, label, { align: "center", weight: "bold", size: "xs" }), ...rows];
+  return b;
 }
 
 // src/handlers/context.js
@@ -1111,8 +1171,8 @@ async function cmdList(ctx, group) {
     `รวม: เสือ=${fmt(totals.tiger)} | มังกร=${fmt(totals.dragon)} | คู่=${fmt(totals.pair)} | เสมอ=${fmt(totals.tie)}`
   );
   const text = lines.join("\n");
-  const card = ctx.flexOn("list") ? listCard({ round_number: round.round_number, members: [...by.values()], totals }) : null;
-  return ctx.send(card ? flexMessage(text, card) : text);
+  const cards = ctx.flexOn("list") ? listCards({ round_number: round.round_number, members: [...by.values()], totals }) : null;
+  return ctx.send(cards ? cards.map((c, i) => flexMessage(i ? `รายการเดิมพันรอบที่ #${round.round_number} (ต่อ)` : text, c)) : text);
 }
 async function cmdResult(ctx, group, c) {
   const r = await ctx.db.rpc("set_result", { p_group: group.id, p_result: c.result });
@@ -1157,6 +1217,30 @@ async function cmdClear(ctx, group) {
 พิมพ์ผลใหม่ได้ (มค / สค / เสมอ / ส / ม)`);
   return ctx.send("ไม่มีผลรอบปัจจุบันให้แก้ (หรือสรุปไปแล้ว)");
 }
+async function boardMessage(ctx, group) {
+  if (!ctx.flexOn("board")) return null;
+  try {
+    const g = await ctx.db.one(`groups?id=eq.${group.id}&select=round_epoch`);
+    const rows = await ctx.db.get(
+      `rounds?group_id=eq.${group.id}&epoch=eq.${g?.round_epoch ?? 0}&status=eq.settled&result=not.is.null&select=round_number,result&order=round_number.asc&limit=5000`
+    );
+    const results = rows.filter((x) => x.result);
+    if (!results.length) return null;
+    return flexMessage("กระดานผลย้อนหลัง", boardCard(results));
+  } catch (e) {
+    console.error("board", e.message);
+    return null;
+  }
+}
+async function cmdBoard(ctx, group) {
+  const m = await boardMessage(ctx, group);
+  return ctx.send(m || ctx.msgs.board_empty);
+}
+async function cmdClearRounds(ctx, group) {
+  const r = await ctx.db.rpc("clear_rounds", { p_group: group.id });
+  if (r.ok) return ctx.say("clear_round_ok");
+  if (r.error === "active_round_exists") return ctx.say("clear_round_active", { round: r.round_number });
+}
 async function cmdSettle(ctx, group) {
   const r = await ctx.db.rpc("settle_round", { p_group: group.id });
   if (r.error === "no_closed_round") return ctx.send("ไม่มีรอบที่ปิดแล้วสำหรับสรุป\nต้องปิดรอบ แล้วใส่ผล แล้วค่อยสรุป");
@@ -1169,8 +1253,11 @@ async function cmdSettle(ctx, group) {
     lines.push(`คุณ ${s.name}`, `${sign}          ${fmt(s.credit)} 💰`, "────────────────");
   }
   const text = lines.join("\n");
-  const card = ctx.flexOn("settle") ? settleCard(r) : null;
-  return ctx.send(card ? flexMessage(text, card) : text);
+  const cards = ctx.flexOn("settle") ? settleCards(r) : null;
+  const out = cards ? cards.map((c, i) => flexMessage(i ? `สรุปผลเดิมพันรอบที่ #${r.round_number} (ต่อ)` : text, c)) : [text];
+  const board = await boardMessage(ctx, group);
+  if (board) out.push(board);
+  return ctx.send(out);
 }
 async function cmdWdList(ctx) {
   const rows = await ctx.db.get("withdrawals?status=eq.pending&select=id,amount,snapshot,created_at&order=id");
@@ -1233,6 +1320,10 @@ async function dispatchGame(ctx, group, member, c) {
       return cmdBank(ctx);
     case "revert":
       return cmdRevert(ctx, group, c);
+    case "board":
+      return cmdBoard(ctx, group);
+    case "clear_round":
+      return cmdClearRounds(ctx, group);
     case "credit":
       return cmdCredit(ctx, member, c);
     case "open":
