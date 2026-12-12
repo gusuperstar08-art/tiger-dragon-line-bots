@@ -163,3 +163,23 @@ OA ไม่รับเดิมพันและเงียบกับข�
 3. สร้าง Google Sheet เปล่า → Share ให้อีเมล `client_email` ใน JSON เป็น "ผู้แก้ไข"
 4. ตั้งค่า → Google Sheets: วางลิงก์ชีต เลือกสำรองอัตโนมัติ (ปิด/ทุกชั่วโมง/วันละครั้ง) แล้วกด "บันทึกและสำรองตอนนี้"
 ระบบสร้างแท็บ สมาชิก · ถอนเงิน · ธุรกรรม · รอบ · เดิมพัน พร้อมหัวคอลัมน์ภาษาไทยอัตโนมัติ และเขียนทับแท็บเหล่านี้ทุกครั้ง
+
+---
+
+## ขั้นต่ำ/สูงสุดแยกตามประเภท
+ตั้งค่า → ทั่วไป: เสือ / มังกร / คู่ / เสมอ ตั้งแทงขั้นต่ำและสูงสุด (0 = ไม่จำกัด) แยกกันได้ ค่าถูกล็อกในรอบตอนพิมพ์ O (ต้องรัน migration `0005_limits_per_type.sql` — รันใน Supabase ของคุณแล้ว)
+
+## Rich Menu: ปุ่มเปิดลิงก์
+แต่ละช่องเลือกได้ “ส่งข้อความ” หรือ “เปิดลิงก์” (https://…)
+
+## ลงทะเบียนผ่าน LINE Login (ลิงก์ `/register`)
+ฟอร์ม: ชื่อ-นามสกุล*, ธนาคาร* (เลือกจากรายการ), เลขบัญชี*, รู้จักเราผ่าน (ไม่บังคับ), ปุ่ม ลงทะเบียน / ยกเลิก
+
+ตั้งค่า (ครั้งเดียว):
+1. LINE Developers Console → เข้า **Provider เดียวกับ Messaging API ของบอท** (สำคัญ: ต้อง Provider เดียวกัน userId ถึงตรงกัน) → Create channel → **LINE Login** → ประเภท Web app
+2. ในแท็บ LINE Login ใส่ **Callback URL** = `https://<โดเมน worker ของคุณ>/api/line/callback` แล้วกด Publish channel
+3. Cloudflare → Worker → Settings → Variables and Secrets เพิ่ม
+   - `LINE_LOGIN_CHANNEL_ID` = Channel ID (Variable หรือ Secret ก็ได้)
+   - `LINE_LOGIN_CHANNEL_SECRET` = Channel secret (**Secret**)
+4. ส่งลิงก์ `https://<โดเมน>/register` ให้ผู้สมัคร หรือใส่ในปุ่ม Rich Menu ชนิด “เปิดลิงก์” · พิมพ์ “สมัคร” ในแชต OA บอทจะส่งลิงก์ให้
+ต้องรัน migration `0005` (เพิ่มคอลัมน์ `members.source`)

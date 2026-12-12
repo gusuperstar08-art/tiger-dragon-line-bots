@@ -16,4 +16,6 @@ SUPABASE_ANON_KEY = "sb_publishable_Z5pg45d4ZAysbthZkc3gcA_OrKUHbBO"
 #   SUPABASE_SERVICE_ROLE_KEY
 #   LINE_CHANNEL_SECRET
 #   LINE_CHANNEL_ACCESS_TOKEN
+#   LINE_LOGIN_CHANNEL_SECRET   (หน้าลงทะเบียน LINE Login)
+#   LINE_LOGIN_CHANNEL_ID       (Channel ID ของ LINE Login — ใส่เป็น Variable หรือ Secret ก็ได้)
 #   GOOGLE_SERVICE_ACCOUNT   (ไม่บังคับ: JSON ของ service account สำหรับสำรองลง Google Sheets)
