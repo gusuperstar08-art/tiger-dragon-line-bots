@@ -8,6 +8,7 @@ crons = ["* * * * *"]
 
 # ค่าที่ไม่ลับ (ใส่ตรงนี้ได้ — publishable key ออกแบบให้เปิดเผยได้)
 [vars]
+SLIPOK_BRANCH_ID = "83411"
 SUPABASE_URL = "https://knndigmcmuryorthrdgd.supabase.co"
 SUPABASE_ANON_KEY = "sb_publishable_Z5pg45d4ZAysbthZkc3gcA_OrKUHbBO"
 
@@ -19,3 +20,4 @@ SUPABASE_ANON_KEY = "sb_publishable_Z5pg45d4ZAysbthZkc3gcA_OrKUHbBO"
 #   LINE_LOGIN_CHANNEL_SECRET   (หน้าลงทะเบียน LINE Login)
 #   LINE_LOGIN_CHANNEL_ID       (Channel ID ของ LINE Login — ใส่เป็น Variable หรือ Secret ก็ได้)
 #   GOOGLE_SERVICE_ACCOUNT   (ไม่บังคับ: JSON ของ service account สำหรับสำรองลง Google Sheets)
+#   SLIPOK_API_KEY           (Secret: API Key ของ SlipOK — ห้ามใส่ใน GitHub/แชต)
