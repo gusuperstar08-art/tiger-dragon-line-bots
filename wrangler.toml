@@ -2,6 +2,10 @@ name = "tiger-dragon-line-bots"   # ต้องตรงกับชื่อ W
 main = "worker.js"
 compatibility_date = "2025-06-01"
 
+# ทุกนาที: ส่งบอร์ดแคสต์ตามเวลาที่ตั้งไว้ + สำรอง Google Sheets อัตโนมัติ
+[triggers]
+crons = ["* * * * *"]
+
 # ค่าที่ไม่ลับ (ใส่ตรงนี้ได้ — publishable key ออกแบบให้เปิดเผยได้)
 [vars]
 SUPABASE_URL = "https://knndigmcmuryorthrdgd.supabase.co"
@@ -12,3 +16,4 @@ SUPABASE_ANON_KEY = "sb_publishable_Z5pg45d4ZAysbthZkc3gcA_OrKUHbBO"
 #   SUPABASE_SERVICE_ROLE_KEY
 #   LINE_CHANNEL_SECRET
 #   LINE_CHANNEL_ACCESS_TOKEN
+#   GOOGLE_SERVICE_ACCOUNT   (ไม่บังคับ: JSON ของ service account สำหรับสำรองลง Google Sheets)
